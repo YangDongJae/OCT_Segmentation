@@ -10,12 +10,12 @@ if ~isfield(Info, 'thrEdge'),        Info.thrEdge          = 5; end   % + edge o
 if ~isfield(Info, 'dBRange'),        Info.dBRange          = 40; end
 if ~isfield(Info, 'segmentFigureOn'), Info.segmentFigureOn = false; end
 
-%% 1) Initial layers
-[ILM, NFL, ISOS_pre] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY]);
+%% 1) Initial layers (BOTTOM-UP: RPE first, then ISOS)
+[RPE_pre, ISOS_pre, ILM, NFL] = fastRPEISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY]);
 [L, W, H] = size(intImg);
 
 %%
-% Metric-aware RANSAC surface fit
+% Metric-aware RANSAC surface fit for RPE (more stable than ISOS)
 if ~isfield(Info,'scanSize') || numel(Info.scanSize)~=2
     error('Info.scanSize must be [scanX_mm scanY_mm].');
 end
@@ -23,22 +23,22 @@ end
 % RANSAC sampling density per mm
 samplesPerMM = 100;
 
-% Inlier tolerance of 25 um in RANSAC
-ISOS_fit = fitISOS_RANSAC_subsample(ISOS_pre, Info.scanSize, samplesPerMM, InlierTol = 25e-3/Info.depthPerPixel);
+% Inlier tolerance of 30 um in RANSAC (slightly relaxed for RPE)
+RPE_fit = fitISOS_RANSAC_subsample(RPE_pre, Info.scanSize, samplesPerMM, InlierTol = 30e-3/Info.depthPerPixel);
 
-%% 2) Build flattened slab around ISOS: [-10 µm, +90 µm]
-dzLow_mm  = -0.01;       % -10 µm
-dzHigh_mm =  0.09;       % +90 µm
+%% 2) Build flattened slab around RPE: [-90 µm, +10 µm] (reversed from ISOS)
+dzLow_mm  = -0.09;       % -90 µm (above RPE, toward retina)
+dzHigh_mm =  0.01;       % +10 µm (below RPE, into choroid)
 dzLow  = round(dzLow_mm  / Info.depthPerPixel);
 dzHigh = round(dzHigh_mm / Info.depthPerPixel);
 slabLen = dzHigh - dzLow + 1;
 
-% Choose target index where ISOS should land after shift so that the [dzLow..dzHigh]
+% Choose target index where RPE should land after shift so that the [dzLow..dzHigh]
 % window maps to [1..slabLen] indices:
 z0 = 1 - dzLow;                                    % scalar
 
-% Per-(x,y) fractional shift (in samples) to move ISOS to z0
-s = z0 - ISOS_fit;                                 % W x H (can be fractional)
+% Per-(x,y) fractional shift (in samples) to move RPE to z0
+s = z0 - RPE_fit;                                  % W x H (can be fractional)
 s3 = reshape(s, [1 W H]);                          % 1 x W x H for broadcasting
 
 % FFT along z, multiply by per-column phase ramp, IFFT back
@@ -56,49 +56,124 @@ flatSlab = Xshift(1 : slabLen, :, :);
 anisSig = [Info.sigmaZ, 4*Info.sigmaX, 4*Info.sigmaY];
 flatSlabFilt = imgaussfilt3(flatSlab, anisSig);
 
-%% 5) Re-segment ISOS and segment RPE in the filtered, flattened slab
-%     Both use the same helper: select window near an average edge, then per-column
-%     peak picking (polarity-specific) with sub-pixel parabolic refinement.
-winHalf = max(1, round(2*Info.sigmaZ));            % half-window in gradient index
+%% 5) Advanced Re-segmentation: Ridge Detection + ROI Masking + Graph-based DP
+%     Gold standard approach to avoid vascular artifacts
 
-ISOS_offset = zeros(W, H);                          % offsets in SLAB coordinates
 RPE_offset  = zeros(W, H);
+ISOS_offset = zeros(W, H);
 
 for f = 1:H
     V = double(flatSlabFilt(:,:,f));                % slabLen x W
-
-    % ISOS: *first* strong *positive* edge
-    ISOS_offset(:,f) = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf);
-
-    % RPE: *last* strong *negative* edge
-    RPE_offset(:,f) = detectClosestPeaksFromEdges(V, -1, Info.thrEdge, winHalf);
+    
+    %% 5.1) Ridge Detection Filter (detect thick bright bands, not just edges)
+    % Kernel: [-1 -1 2 2 2 -1 -1]' finds "Dark-Bright-Dark" pattern
+    % RPE is a thick hyperreflective band; vessels are thin edges
+    ridgeKernel = [-1; -1; -1; 3; 3; 3; -1; -1; -1];
+    ridgeKernel = ridgeKernel / sum(abs(ridgeKernel));
+    
+    % Apply ridge filter to each A-scan (column)
+    ridgeResponse = zeros(size(V));
+    for x = 1:W
+        ridgeResponse(:,x) = conv(V(:,x), ridgeKernel, 'same');
+    end
+    ridgeResponse = max(ridgeResponse, 0);  % Keep only positive responses
+    
+    %% 5.2) ROI Masking: Limit search to ±15 pixels around z0 (RPE_fit position)
+    % This EXCLUDES deep choroidal vessels from search space
+    roiHalfWidth = 15;
+    z0 = 1 - dzLow;  % Target position where RPE_fit was flattened to
+    
+    roiMask = false(slabLen, W);
+    zMin_roi = max(1, z0 - roiHalfWidth);
+    zMax_roi = min(slabLen, z0 + roiHalfWidth);
+    roiMask(zMin_roi:zMax_roi, :) = true;
+    
+    % Apply ROI mask to ridge response
+    ridgeResponseMasked = ridgeResponse .* roiMask;
+    
+    %% 5.3) Graph-based Segmentation (Dynamic Programming)
+    % Find smooth path that maximizes ridge response with smoothness constraint
+    RPE_offset(:,f) = dynamicProgrammingSegment(ridgeResponseMasked, z0, 'max');
+    
+    %% 5.4) ISOS segmentation (simpler: first peak above RPE in ROI)
+    % Search above RPE_offset in a narrow band
+    isosSearchMask = false(slabLen, W);
+    for x = 1:W
+        rpePos = round(RPE_offset(x,f));
+        isosMin = max(1, rpePos - 30);
+        isosMax = max(1, rpePos - 5);
+        isosSearchMask(isosMin:isosMax, x) = true;
+    end
+    
+    % Use gradient for ISOS (first positive peak)
+    G = diff(V, 1, 1);
+    G = [G; zeros(1,W)];  % Pad to match size
+    isosResponse = G .* V .* isosSearchMask;
+    
+    % Find first peak above threshold in each column
+    for x = 1:W
+        searchVec = isosResponse(:,x);
+        peakIdx = find(searchVec > Info.thrEdge, 1, 'first');
+        if isempty(peakIdx)
+            ISOS_offset(x,f) = RPE_offset(x,f) - 10;  % Fallback
+        else
+            ISOS_offset(x,f) = peakIdx;
+        end
+    end
 end
 
 % Map back to original coords and clamp
-ISOS = ISOS_fit + dzLow + ISOS_offset;
-RPE  = ISOS_fit + dzLow + RPE_offset;
+RPE  = RPE_fit + dzLow + RPE_offset;
+ISOS = RPE_fit + dzLow + ISOS_offset;
 
-ISOS = max(1, min(L, ISOS));
+% Ensure proper ordering: ISOS must be above (smaller z) than RPE
 RPE  = max(1, min(L, RPE));
+ISOS = max(1, min(L, ISOS));
+ISOS = min(ISOS, RPE - 2);  % Enforce ISOS at least 2 pixels above RPE
 
-%% 6) Debug plot
+%% 6) Debug plot with Ridge Response visualization
 if Info.segmentFigureOn
     fig301 = figure(301);
     if isfield(Info,'figurePos24') && numel(Info.figurePos24) >= 5
         set(fig301,'OuterPosition',Info.figurePos24{5});
     end
     for f = 1:H
-        figure(301);
+        figure(301); clf;
+        
+        % Subplot 1: Original image with segmentation
+        subplot(2,1,1);
         imagesc(10*log10(intImg(:,:,f)+1), [0 Info.dBRange]); colormap gray; hold on;
-        plot(ILM(:,f), 'r', 'LineWidth', 1.2);     % ILM in red
-        plot(NFL(:,f), 'g', 'LineWidth', 1.2);     % NFL in green
-        plot(ISOS_fit(:,f),'b', 'LineWidth', 1.2); % fitted ISOS in blue
-        plot(ISOS(:,f),'y', 'LineWidth', 1.2);     % refined ISOS in yellow
-        plot(RPE(:,f), 'c', 'LineWidth', 1.2);     % RPE in cyan
-
-        title(sprintf('Frame %d/%d', f, H));
-        hold off; drawnow;
-        pause(0.01);
+        plot(RPE_fit(:,f), 'm', 'LineWidth', 1.5); % fitted RPE in magenta
+        plot(RPE(:,f), 'c', 'LineWidth', 1.8);     % refined RPE in cyan (thick)
+        plot(ISOS(:,f),'y', 'LineWidth', 1.5);     % refined ISOS in yellow
+        plot(ILM(:,f), 'r--', 'LineWidth', 0.8);   % ILM dummy (dashed)
+        plot(NFL(:,f), 'g--', 'LineWidth', 0.8);   % NFL dummy (dashed)
+        title(sprintf('Frame %d/%d - Original + Segmentation (Graph-based DP)', f, H));
+        legend('RPE fit','RPE (DP)','ISOS','ILM (dummy)','NFL (dummy)','Location','northeast');
+        xlabel('A-scan'); ylabel('Depth (pixels)');
+        hold off;
+        
+        % Subplot 2: Flattened slab with ROI mask
+        subplot(2,1,2);
+        V = double(flatSlabFilt(:,:,f));
+        imagesc(V); colormap('hot'); hold on;
+        
+        % Show ROI boundaries
+        z0 = 1 - dzLow;
+        roiHalfWidth = 15;
+        plot([1 W], [z0-roiHalfWidth z0-roiHalfWidth], 'c--', 'LineWidth', 1);
+        plot([1 W], [z0+roiHalfWidth z0+roiHalfWidth], 'c--', 'LineWidth', 1);
+        plot([1 W], [z0 z0], 'c-', 'LineWidth', 2);
+        
+        % Show detected RPE offset
+        plot(RPE_offset(:,f), 'w', 'LineWidth', 2);
+        
+        title('Flattened Slab + ROI (cyan) + Detected RPE (white)');
+        xlabel('A-scan'); ylabel('Offset (pixels)');
+        legend('ROI bounds','RPE baseline','Detected RPE','Location','northeast');
+        hold off;
+        
+        drawnow; pause(0.02);
     end
 end
 end
@@ -372,4 +447,123 @@ if polarity > 0
 else
     offsets = slabLen - kSub + 0.5;
 end
+end
+
+function path = dynamicProgrammingSegment(costMap, startZ, mode)
+% GRAPH-BASED SEGMENTATION using Dynamic Programming (Dijkstra-like)
+% 
+% Finds smooth path through costMap that optimizes (min or max) total cost
+% with strong smoothness constraint to avoid vascular artifacts
+%
+% Inputs:
+%   costMap : [L x W] response map (higher = better for 'max' mode)
+%   startZ  : scalar, approximate starting z-position (middle column)
+%   mode    : 'min' or 'max' (minimize or maximize cost)
+%
+% Output:
+%   path    : [W x 1] optimal z-indices for each x-position
+%
+% Algorithm: Forward DP with backtracking
+% Cost = Data_term + Smoothness_penalty
+
+[L, W] = size(costMap);
+
+% Normalize costMap to [0,1] range
+if strcmp(mode, 'max')
+    % For maximization, invert to minimization problem
+    costMap = max(costMap(:)) - costMap;
+end
+costMap = (costMap - min(costMap(:))) / (max(costMap(:)) - min(costMap(:)) + eps);
+
+% Smoothness penalty weight (higher = stronger smoothness constraint)
+% Set VERY HIGH to prevent jumping to vessels
+smoothWeight = 20;  % Aggressive smoothness
+
+% Initialize accumulation cost matrix
+accumCost = inf(L, W);
+
+% Starting column initialization (middle column)
+midCol = round(W/2);
+for z = 1:L
+    accumCost(z, midCol) = costMap(z, midCol);
+end
+
+% Store backpointer for path reconstruction
+backPtr = zeros(L, W);
+
+%% Forward pass: left-to-right
+for x = (midCol+1):W
+    for z = 1:L
+        % Consider transitions from previous column (3 directions)
+        % From z-1 (diagonal up), z (horizontal), z+1 (diagonal down)
+        prevZ_candidates = max(1, z-1) : min(L, z+1);
+        
+        minCost = inf;
+        bestPrevZ = z;
+        
+        for prevZ = prevZ_candidates
+            % Data cost
+            dataCost = costMap(z, x);
+            
+            % Smoothness cost (vertical distance penalty)
+            vertDist = abs(z - prevZ);
+            smoothCost = smoothWeight * vertDist^2;  % Quadratic penalty
+            
+            % Total cost from this transition
+            totalCost = accumCost(prevZ, x-1) + dataCost + smoothCost;
+            
+            if totalCost < minCost
+                minCost = totalCost;
+                bestPrevZ = prevZ;
+            end
+        end
+        
+        accumCost(z, x) = minCost;
+        backPtr(z, x) = bestPrevZ;
+    end
+end
+
+%% Forward pass: right-to-left from middle
+for x = (midCol-1):-1:1
+    for z = 1:L
+        prevZ_candidates = max(1, z-1) : min(L, z+1);
+        
+        minCost = inf;
+        bestPrevZ = z;
+        
+        for prevZ = prevZ_candidates
+            dataCost = costMap(z, x);
+            vertDist = abs(z - prevZ);
+            smoothCost = smoothWeight * vertDist^2;
+            totalCost = accumCost(prevZ, x+1) + dataCost + smoothCost;
+            
+            if totalCost < minCost
+                minCost = totalCost;
+                bestPrevZ = prevZ;
+            end
+        end
+        
+        accumCost(z, x) = minCost;
+        backPtr(z, x) = bestPrevZ;
+    end
+end
+
+%% Backtracking: Find optimal path
+path = zeros(W, 1);
+
+% Start from middle column (find minimum cost)
+[~, path(midCol)] = min(accumCost(:, midCol));
+
+% Trace right
+for x = (midCol+1):W
+    path(x) = backPtr(path(x-1), x);
+end
+
+% Trace left
+for x = (midCol-1):-1:1
+    path(x) = backPtr(path(x+1), x+1);
+end
+
+% Final smoothing with median filter to remove residual outliers
+path = medfilt1(path, 5);
 end
