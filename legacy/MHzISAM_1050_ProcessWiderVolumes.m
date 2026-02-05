@@ -1,0 +1,709 @@
+function MHzISAM_1050_ProcessWiderVolumes(dFileName, vols, subvols, Info)
+%% Processing Prep
+
+dFileNameDisp = dFileName;
+dFileNameDisp(strfind(dFileNameDisp,'\')) = '/';
+fprintf(['Processing ' dFileNameDisp '.data\n']);
+
+% 데이터셋 ID 추출 (파일명에서 'd숫자' 패턴 추출)
+[~, baseName] = fileparts(dFileName);
+datasetMatch = regexp(baseName, '^d(\d+)', 'tokens');
+if ~isempty(datasetMatch)
+    Info.datasetId = str2double(datasetMatch{1}{1});
+else
+    Info.datasetId = 1; % 기본값
+end
+
+% 루트 경로 추출 (dFileName에서 data/raw/config 부분 확인 후 추출)
+dFileDir = fileparts(dFileName);
+if contains(dFileDir, fullfile('data', 'raw', 'config'))
+    % 새 디렉토리 구조인 경우: data/raw/config에서 루트까지 올라감
+    Info.root = fileparts(fileparts(fileparts(dFileDir)));
+else
+    % 기존 구조인 경우: dFileName의 부모 디렉토리를 루트로 사용
+    Info.root = dFileDir;
+end
+
+% background and noise profile
+[Info.bgMean, Info.bgOsc, Info.trigDelay, ~] = calcBG(dFileName, Info);
+Info.invNoiseProfile = 1./calcNoise(dFileName,Info);
+
+% Gaussian kernel for adjacent autocorrelation filtering for resampling
+Info.frameG = fspecial('gaussian', [1 2*ceil(9*Info.sigmaX)+1], 3*Info.sigmaX);
+
+% Disp Coeff Optimize
+if Info.autoDisp
+    options = optimoptions('surrogateopt','MaxFunctionEvaluations',300);
+
+    fid = fopen([dFileName '.data'],'r','l');
+    fun2 = @(d2) evalDisp(fid, 1, 1, [d2, Info.dispCompParam(2)], Info);
+    Info.dispCompParam(1) = surrogateopt(fun2,Info.dispCompParam(1)-25, Info.dispCompParam(1)+25, options);
+    fun3 = @(d3) evalDisp(fid, 1, 1, [Info.dispCompParam(1), d3], Info);
+    Info.dispCompParam(2) = surrogateopt(fun3,Info.dispCompParam(2)-5, Info.dispCompParam(2)+5, options);
+    fun = @(d) evalDisp(fid, 1, 1, d, Info);
+    Info.dispCompParam = surrogateopt(fun,[Info.dispCompParam(1)-1, Info.dispCompParam(2)-0.1],[Info.dispCompParam(1)+1, Info.dispCompParam(2)+0.1], options);
+
+    fprintf('Dispersion Coefficients Optimized at %.2f, %.2f\n',Info.dispCompParam(1),Info.dispCompParam(2));
+    fclose(fid);
+end
+kDisp = linspace(-1 + 2/Info.numUsedSamples, 1, Info.numUsedSamples).';
+Info.dispComp = Info.dispComp.*exp(-1i*(Info.dispCompParam(1)*kDisp.^2 + Info.dispCompParam(2)*kDisp.^3));
+Info.calib = Info.dispComp.*Info.spectralWindow;
+
+% Calculate Zernike Functions
+if Info.CAOenable
+    if isfinite(Info.CAOzMaxOrder)
+        Info.CAOzCoeffsN = (Info.CAOzMaxOrder+4)*(Info.CAOzMaxOrder-1)/2;
+    else
+        Info.CAOzCoeffsN = 6;
+    end
+    Info.CAOimSize = [Info.numImgLines, Info.numImgFrames]; % En face image size
+
+    % calculate zernike functions
+    zFuncs = zeros(Info.CAOimSize(1),Info.CAOimSize(2),Info.CAOzCoeffsN);
+
+    if isfinite(Info.CAOzMaxOrder)
+        k = 1;
+        for n = 2:Info.CAOzMaxOrder
+            for m = -n:2:n
+                zFuncs(:,:,k) = ifftshift(calcZernike(n,m,Info));
+                k = k+1;
+            end
+        end
+    else
+        k = 1;
+        for n = 2:4
+            for m = -(4-n):2:4-n
+                zFuncs(:,:,k) = ifftshift(calcZernike(n,m,Info));
+                k = k+1;
+            end
+        end
+    end
+
+    Info.zFuncsMat = reshape(zFuncs, [], Info.CAOzCoeffsN);
+end
+
+for vol = vols
+    %% Processing
+
+    % Main processing
+    for subvol = subvols
+        Info = processAndSaveSubvol(dFileName, vol, subvol, Info);
+    end
+end
+
+% Finally, save a copy of info file to metadata directory
+metadataDir = fullfile(Info.root, 'data', 'metadata');
+if ~exist(metadataDir, 'dir')
+    mkdir(metadataDir);
+end
+infoFilePath = fullfile(metadataDir, sprintf('d%d_Info.mat', Info.datasetId));
+if exist(infoFilePath, 'file')
+    delete(infoFilePath);
+end
+save(infoFilePath, 'Info');
+
+end
+
+%% Volume Processing
+
+function Info = processAndSaveSubvol(dFileName, vol, subvol, Info)
+
+% 경로 유틸리티로 모든 저장 경로 생성
+paths = createDataPaths(Info.root, Info.datasetId, vol, subvol);
+
+fid = fopen([dFileName '.data'],'r','l');
+
+fringes = zeros(Info.numFTSamples, Info.numImgLines, Info.numImgFrames, 'like', 1i);
+
+fprintf('Processing vol %d/%d subvol %d/%d\n', vol, Info.numVolumes, subvol, Info.numSubvolumes);
+
+[frameShift, firstRawLine, numRawLines] = subvol2Shifts(subvol, Info);
+
+str = [];
+for frame = 1:Info.numImgFrames
+    if mod(frame,10) == 0
+        fprintf(repmat('\b', [1,numel(str)]));
+        str = sprintf('OCT processing frame %d/%d...\n',...
+            frame, Info.numImgFrames);
+        fprintf(str);
+    end
+    fringes(:,:,frame) = processFrame(fid, vol, frameShift + frame, firstRawLine, numRawLines, Info);
+end
+fprintf(repmat('\b', [1,numel(str)]));
+
+% Remove bulk motion/galvo scan phase
+fringes = stabilizePhase(fringes, Info);
+
+img = ifft(fringes);
+img = img(1:Info.numImgPixels,:,:);
+
+doSegmentation = Info.CAOenable || Info.ISAMenable || Info.saveFlattened || Info.segmentOnly;
+
+if doSegmentation
+    if exist(paths.layers, 'file') && ~Info.segmentOnly
+        load(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
+    else
+        [ILM, NFL, ISOS, RPE] = segmentPRLNFL(abs(img).^2,Info);
+        save(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
+    end
+end
+
+if Info.segmentOnly
+    return;
+end
+
+% % Options for paper figures
+% if Info.stabilizePhaseRevert
+%     fringes = revertFringes(fringes, cumPhaseY, Info);
+%     img = ifft(fringes);
+%     img = img(1:Info.numImgPixels,:,:);
+%
+%     pixelShiftY = repmat(cumPhaseY.'/Info.radPerPixel,[Info.numImgLines, 1]);
+%     ILM = ILM + pixelShiftY;
+%     NFL = NFL + pixelShiftY;
+%     ISOS = ISOS + pixelShiftY;
+%     RPE = RPE + pixelShiftY;
+% elseif Info.stabilizePhaseWrap
+%     doppPhaseY = wrapToPi(diff(cumPhaseY));
+%     cumPhaseYWrap = cumsum([0; doppPhaseY]);
+%     fringes = revertFringes(fringes, cumPhaseY-cumPhaseYWrap, Info);
+%     img = ifft(fringes);
+%     img = img(1:Info.numImgPixels,:,:);
+%
+%     pixelShiftY = repmat((cumPhaseY-cumPhaseYWrap).'/Info.radPerPixel,[Info.numImgLines, 1]);
+%     ILM = ILM + pixelShiftY;
+%     NFL = NFL + pixelShiftY;
+%     ISOS = ISOS + pixelShiftY;
+%     RPE = RPE + pixelShiftY;
+% end
+
+if Info.saveOriginal
+    if exist(paths.img_original, 'file')
+        delete(paths.img_original);
+    end
+
+    str = [];
+    for frame = 1:Info.numImgFrames
+        if mod(frame,10) == 0
+            fprintf(repmat('\b', [1,numel(str)]));
+            str = sprintf('OCT original saving vol %d/%d, subvol %d/%d, frame %d/%d...\n',...
+                vol, Info.numVolumes, subvol, Info.numSubvolumes, frame, Info.numImgFrames);
+            fprintf(str);
+        end
+
+        absImg = abs(img(:,:,frame));
+        absImgLog = 20*log10(absImg);
+        intImgLog_uint16 = uint16(absImgLog/Info.dBRange*(2^16-1));
+        imwrite(intImgLog_uint16, paths.img_original, 'writemode', 'append');
+
+        if mod(frame,10) == 0
+            figure(2);
+            imagesc(intImgLog, [0 Info.dBRange]); colormap gray;
+            title(['OCT Original frame ' sprintf('%d',frame)])
+            pause(0.01);
+        end
+    end
+    fprintf(repmat('\b', [1,numel(str)]));
+end
+
+if doSegmentation
+
+    ILMstart = max(1,floor(min(ILM(:))));
+    ILMend = min(Info.numImgPixels, ceil(max(NFL(:))));
+
+    ISOSmean = round(mean(ISOS(:),'omitnan'));
+    RPEmean = round(mean(RPE(:),'omitnan'));
+
+    Info.zfMap(vol) = (ISOSmean+RPEmean)/2;
+
+end
+
+if Info.ISAMenable && Info.ISAMsaveProgress
+    % switch dimensions
+    ILMslab = ILM-ILMstart+1;
+    NFLslab = NFL-ILMstart+1;
+    GCLstartSlab = (NFL*Info.GCLprct(2) + ISOS*(100-Info.GCLprct(2)))/100-ILMstart+1;
+    GCLendSlab = (NFL*Info.GCLprct(1) + ISOS*(100-Info.GCLprct(1)))/100-ILMstart+1;
+
+    if exist(paths.enface_rnfl, 'file')
+        delete(paths.enface_rnfl);
+    end
+
+    if exist(paths.enface_gcl, 'file')
+        delete(paths.enface_gcl);
+    end
+
+    absImgSlab = permute(abs(img(ILMstart:ILMend,:,:)), [2 3 1]);
+
+    % Save NFL projection
+    enFace = projBtwnLayers(absImgSlab, ILMslab, NFLslab);
+    enFace_uint16 = uint16(20*log10(enFace)/Info.dBRange*65535);
+    imwrite(enFace_uint16.', paths.enface_rnfl, 'writemode', 'append');
+
+    % Save GCL projection
+    enFace = projBtwnLayers(absImgSlab, GCLstartSlab, GCLendSlab);
+    enFace_uint16 = uint16(20*log10(enFace)/Info.dBRange*65535);
+    imwrite(enFace_uint16.', paths.enface_gcl, 'writemode', 'append');
+end
+
+if Info.CAOenable
+    PRLstart = floor(min(ISOS(:)));
+    PRLend = ceil(max(RPE(:)));
+    imgSlab = permute(img(PRLstart:PRLend, :, :), [2 3 1]);
+    ISOSslab = ISOS-PRLstart+1;
+    RPEslab = RPE-PRLstart+1;
+
+    % Generate complex-valued projection of ISOS for CAO optimization
+    FACz = imgSlab(:,:,2:end).*conj(imgSlab(:,:,1:end-1));
+    phaseSlope = angle(mean(FACz,'all'));
+    N = PRLend-PRLstart+1;
+    imgSlabComp = imgSlab.*exp(-1i*phaseSlope*reshape(ceil(-N/2):ceil(N/2)-1,[1 1 N]));
+    imgSlabProj = projBtwnLayers(imgSlabComp,ISOSslab,(ISOSslab+RPEslab)/2);
+
+    % Save PRL projection before CAO
+    if Info.CAOsaveProgress
+        if exist(paths.enface_prl, 'file')
+            delete(paths.enface_prl);
+        end
+
+        sqrtImgSlab = sqrt(abs(imgSlab));
+
+        enFace = projBtwnLayers(sqrtImgSlab,ISOSslab,(ISOSslab+RPEslab)/2);
+        enFace_uint16 = uint16(enFace/10^(Info.dBRange/40)*65535);
+        imwrite(enFace_uint16.', paths.enface_prl, 'writemode', 'append');
+
+        fig400 = figure(400);
+        set(fig400,'OuterPosition',Info.figurePos14{4});
+        subplot(2,1,1)
+        imagesc(enFace_uint16.'); colormap gray;
+        pause(0.01);
+    end
+
+    % CAO
+    if exist(paths.cao_base, 'file')
+        load(paths.cao_base, 'CAOfilter');
+    else
+        % FD image
+        ImgSlabProj = fft2(imgSlabProj);
+
+        if Info.CAOautoconv
+            % CAO amplitude profile
+            Info.CAOamp = makeGaussProfile(abs(ImgSlabProj).^2);
+        end
+
+        % zernike-based heuristic optimization
+        zCoeffs = optimizeZernike_hybrid(ImgSlabProj, Info);
+
+        % final Zernike Application
+        zPhase  = reshape(Info.zFuncsMat * zCoeffs, Info.CAOimSize);
+        CAOfilter = exp(-1i*zPhase);
+
+        % Construct autoconvo phase
+        if Info.CAOautoconv
+            A = Info.CAOamp .* CAOfilter;
+            A = fft2(ifft2(A).^2);
+            CAOfilter = A./abs(A);
+        end
+
+        % remove shifts
+        AbsSlabProj = fftshift(abs(ImgSlabProj));
+        Wx = AbsSlabProj(1:end-1,:).*AbsSlabProj(2:end,:);
+        Wy = AbsSlabProj(:,1:end-1).*AbsSlabProj(:,2:end);
+        
+        E = fftshift(CAOfilter);
+        
+        % circular mean of phase increments
+        dx = conj(E(1:end-1,:)) .* E(2:end,:);
+        dy = conj(E(:,1:end-1)) .* E(:,2:end);
+
+        phGrad_x = angle( sum(dx .* Wx, 'all') );   % rad / pixel
+        phGrad_y = angle( sum(dy .* Wy, 'all') );
+
+        % remove the linear ramp
+        x = (ceil(-Info.CAOimSize(1)/2):ceil(Info.CAOimSize(1)/2)-1).';
+        y = (ceil(-Info.CAOimSize(2)/2):ceil(Info.CAOimSize(2)/2)-1);
+
+        CAOramp = ifftshift(exp(-1i*(x.*phGrad_x + y.*phGrad_y)));
+        CAOfilter = CAOfilter .* CAOramp;
+
+        % save CAO results
+        save(paths.cao_base, 'CAOfilter');
+    end
+
+    % Save PRL projection after CAO
+    if Info.CAOsaveProgress
+        imgSlab = ifft2(fft2(permute(img(PRLstart:PRLend,:,:),[2 3 1]))...
+            .*CAOfilter);
+        sqrtImgSlab = sqrt(abs(imgSlab));
+
+        enFace = projBtwnLayers(sqrtImgSlab,ISOSslab,(ISOSslab+RPEslab)/2);
+        enFace_uint16 = uint16(enFace/10^(Info.dBRange/40)*65535);
+        imwrite(enFace_uint16.', paths.enface_prl, 'writemode', 'append');
+
+        figure(400);
+        subplot(2,1,2)
+        imagesc(enFace_uint16.'); colormap gray;
+        pause(0.01);
+    end
+
+    if Info.ISAMenable
+        if Info.ISAMsaveProgress
+            imgSlab = ifft2(fft2(permute(img(ILMstart:ILMend,:,:),[2 3 1]))...
+                .*CAOfilter);
+            intImgSlab = abs(imgSlab).^2;
+
+            % Save GCL projection before ISAM
+            enFace = projBtwnLayers(intImgSlab, GCLstartSlab, GCLendSlab);
+            enFace_uint16 = uint16(10*log10(enFace)/Info.dBRange*65535);
+            imwrite(enFace_uint16.', paths.enface_gcl, 'writemode', 'append');
+
+            % Save NFL projection before ISAM
+            enFace = projBtwnLayers(intImgSlab, ILMslab, NFLslab);
+            enFace_uint16 = uint16(10*log10(enFace)/Info.dBRange*65535);
+            imwrite(enFace_uint16.', paths.enface_rnfl, 'writemode', 'append');
+        end
+        % apply CAO to xyz k-space
+        fringes = fft(fft(fringes,[],2),[],3);
+        fringes = fringes.*permute(CAOfilter, [3 1 2]);
+    else
+        img = ifft(ifft(fft(fft(img,[],2),[],3).*permute(CAOfilter, [3 1 2]),[],3),[],2);
+    end
+end
+
+if Info.ISAMenable
+    if ~Info.CAOenable
+        fringes = fft(fft(fringes,[],2),[],3);
+    end
+
+    % Optimize transverse scale factor for ISAM
+    if Info.ISAMautoOpt
+        img = ifft(ifft(fft(fft(img,[],2),[],3).*permute(CAOfilter, [3 1 2]),[],3),[],2);
+        imgSlab = permute(img(ILMstart:ILMend,:,:), [2 3 1]);
+        ILMslab = ILM-ILMstart+1;
+        NFLslab = NFL-ILMstart+1;
+        dz = mean((ISOS(:)+RPE(:)-ILM(:)-NFL(:))/2,'omitnan');
+
+        Info.ISAMscanFactor = optimizeISAM_surrogate(imgSlab, dz, ILMslab, NFLslab, Info);
+        Info.ISAMautoOpt = false;
+    end
+
+    % Apply ISAM
+    fringes = resampleISAM(fringes, Info.zfMap(vol),Info,'x');
+    fringes = resampleISAM(fringes, Info.zfMap(vol),Info,'y');
+
+    img = ifft(ifft(ifft(fringes,[],3),[],2),[],1);
+    img = img(1:Info.numImgPixels,:,:);
+
+    % Save PRL after ISAM
+    if Info.CAOenable && Info.CAOsaveProgress
+        sqrtImgSlab = permute(sqrt(abs(img(PRLstart:PRLend, :, :))), [2 3 1]);
+
+        enFace = projBtwnLayers(sqrtImgSlab,ISOSslab,(ISOSslab+RPEslab)/2);
+        enFace_uint16 = uint16(enFace/10^(Info.dBRange/40)*65535);
+
+        imwrite(enFace_uint16.', paths.enface_prl, 'writemode', 'append');
+    end
+
+    if Info.ISAMsaveProgress
+        absImgSlab = permute(abs(img(ILMstart:ILMend,:,:)), [2 3 1]);
+
+        % Save GCL projection
+        enFace = projBtwnLayers(absImgSlab, GCLstartSlab, GCLendSlab);
+        enFace_uint16 = uint16(20*log10(enFace)/Info.dBRange*65535);
+        imwrite(enFace_uint16.', paths.enface_gcl, 'writemode', 'append');
+
+        % Save NFL projection
+        enFace = projBtwnLayers(absImgSlab, ILMslab, NFLslab);
+        enFace_uint16 = uint16(20*log10(enFace)/Info.dBRange*65535);
+        imwrite(enFace_uint16.', paths.enface_rnfl, 'writemode', 'append');
+    end
+end
+
+% Saving the B-scans - Housekeeping
+if Info.saveIntensity
+    if exist(paths.img_intensity, 'file')
+        delete(paths.img_intensity);
+    end
+    if doSegmentation
+        % RPE-flattened B-scans
+        if Info.saveFlattened
+            if exist(paths.img_flattened, 'file')
+                delete(paths.img_flattened);
+            end
+        end
+        if Info.saveRPELin
+            if exist(paths.enface_rpe, 'file')
+                delete(paths.enface_rpe);
+            end
+        end
+    end
+end
+
+if Info.savePhase
+    if exist(paths.img_phase, 'file')
+        delete(paths.img_phase);
+    end
+end
+
+% Saving the B-scans
+str = [];
+for frame = 1:Info.numImgFrames
+    if mod(frame,10) == 0
+        fprintf(repmat('\b', [1,length(str)]));
+        str = sprintf('OCT saving front vol %d/%d, subvol %d/%d, frame %d/%d...\n',...
+            vol, Info.numVolumes, subvol, Info.numSubvolumes, frame, Info.numImgFrames);
+        fprintf(str);
+    end
+
+    if Info.saveIntensity
+        absImg = abs(img(:,:,frame));
+        absImgLog = max(20*log10(absImg),0);
+        absImgLog_uint16 = uint16(absImgLog/Info.dBRange*(2^16-1));
+        imwrite(absImgLog_uint16, paths.img_intensity, 'writemode', 'append');
+
+        if doSegmentation
+            if Info.saveFlattened
+                absImgLogFlat = shiftImageDFT(absImgLog,Info.numImgPixels/2-RPE(:,frame));
+                absImgLogFlat_uint16 = uint16(absImgLogFlat/Info.dBRange*(2^16-1));
+                imwrite(absImgLogFlat_uint16, paths.img_flattened, 'writemode', 'append');
+            end
+        end
+
+        if mod(frame,10) == 0
+            figure(2);
+            imagesc(absImgLog, [0 Info.dBRange]); colormap gray;
+            title(['OCT Int frame ' sprintf('%d',frame)])
+            pause(0.01);
+        end
+    end
+
+    if Info.savePhase
+        phImg = angle(img(:,:,frame));
+        phImg_uint16 = uint16((phImg/(2*pi)+0.5)*(2^16-1));
+        imwrite(phImg_uint16, paths.img_phase, 'writemode', 'append');
+    end
+end
+
+% Save RPE-flattened linear slab
+if doSegmentation
+    if Info.saveRPELin
+        enFaceRPE = extractFractionalDepth(img, RPE, Info.RPErange);
+        enFaceRPE_uint16 = uint16(enFaceRPE/10^(Info.dBRange/10)*(2^16-1));
+        for depth = 1:size(enFaceRPE_uint16, 3)
+            imwrite(enFaceRPE_uint16(:,:,depth).', paths.enface_rpe, 'writemode', 'append');
+        end
+    end
+end
+
+fprintf(repmat('\b', [1,numel(str)]));
+
+fclose(fid);
+end
+
+%% Frame Processing
+function fringesResult = processFrame(fid, vol, frame, firstRawLine, numRawLines, Info)
+
+if isnan(numRawLines)
+    fringesResult = zeros([Info.numFTSamples, Info.numImgLines]);
+    return;
+end
+
+% read frame
+lineIdx = Info.initLineShift...
+    + (frame + (Info.numScanFrames+Info.numFlybackFrames)*(vol-1) - 1)...
+    *(Info.numScanLines + Info.numFlybackLines) + firstRawLine - 1;
+
+fseek(fid, 2*(Info.trigDelay + Info.numSamples*(lineIdx-1)), 'bof');
+fringes = fread(fid, [Info.numSamples, numRawLines], 'uint16=>double');
+fringes = fringes(Info.usedSamples,:);
+
+% Background Subtraction
+if Info.adaptiveBG
+    a = sum((fringes-2^15).*(Info.bgMean-2^15),1)./sum((Info.bgMean-2^15).^2,1);
+    fringesBS = (fringes-2^15)./a - (Info.bgMean - 2^15);
+else
+    fringesBS = fringes - Info.bgMean;
+end
+
+if Info.adaptiveBGOsc && any(Info.bgOsc ~= 0)
+    a = sum(fringesBS.*Info.bgOsc,1)./sum(Info.bgOsc.^2,1);
+    fringesBS = fringesBS - a.*Info.bgOsc;
+end
+
+% resample the A-scans
+if Info.doResampleA
+    fringesBS = interp1(Info.resampTraceA, fringesBS,...
+        linspace(0,1,Info.numUsedSamples).','spline');
+end
+
+% Dispersion compensation and windowing
+fringesCalib = fringesBS.*Info.calib;
+
+% Noise normalization
+imgCalib = ifft(fringesCalib).*Info.invNoiseProfile;
+
+% BG residual elimination
+if Info.bgBW > 0
+    imgCalib(1:round(Info.bgBW*Info.numUsedSamples/Info.numFTSamples),:) = 0;
+end
+
+% Hilbert Transform
+imgCalib(1+ceil(Info.numUsedSamples/2):end,:) = 0;
+
+% Start of new resampling code
+fringesCalib = fft(imgCalib);
+
+% Filtering and NUFFT resampling comes here
+if Info.doResampleB && numRawLines ~= Info.numImgLines && any(diff(Info.resampTraceB(firstRawLine:firstRawLine+numRawLines-1))~=1)
+    % quick doppler phase compensation
+    kl = Info.n*2*pi/Info.wlhigh;
+    kh = Info.n*2*pi/Info.wllow;
+    kc = (kh + kl)/2;
+
+    if Info.FDFlip
+        k0 = linspace(-kh, -kl, Info.numUsedSamples).';
+        sign = -1;
+    else
+        k0 = linspace(kl, kh, Info.numUsedSamples).';
+        sign = 1;
+    end
+
+    % simple x-phase correction
+    FAC = imgCalib(1:ceil(Info.numUsedSamples/2),2:end) .* conj(imgCalib(1:ceil(Info.numUsedSamples/2),1:end-1));
+    dPhi = angle(conv(sum(FAC,1),Info.frameG,'same'));
+    phi = cumsum([0 dPhi]);
+    fringesCalib = fringesCalib .* exp(-sign*1i/kc*k0.*phi);
+    
+    N = numRawLines;
+    Nr = Info.numImgLines;
+    P = floor(Nr/2);
+
+    % NUFFT or just FFT, based on resamling trace
+    if Info.resampBuniform
+        FringesCalib = fftshift(fft(fringesCalib,[],2),2);
+        FringesCalib = FringesCalib(:,(-P:P)+floor(N/2)+1);
+
+        % --- phi cubic resample (uniform case) ---
+        phir = interp1(linspace(0,1,N), phi, linspace(0,1,Nr), 'pchip');
+
+    else
+        % NUFFT trace normalization
+        resampTrace = Info.resampTraceB(firstRawLine:firstRawLine+numRawLines-1);
+        resampTrace = (resampTrace - resampTrace(1)) ...
+            / ((resampTrace(end) - resampTrace(1))*N/(N-1));
+
+        FringesCalib = nufft(fringesCalib,resampTrace,-P:P,2);
+
+        % --- phi cubic resample (nonuniform case) ---
+        phir = interp1(resampTrace, phi, linspace(0,1,Nr), 'pchip');
+    end
+
+    % Deal with duplicate sampling of Nyquist for even Nr
+    if mod(Nr,2) == 0
+        FringesCalib(:,1) = (FringesCalib(:,1) + FringesCalib(:,end))/2;
+        FringesCalib = FringesCalib(:,1:end-1);
+    end
+
+    % Filtering
+    if Info.doResampleBFilt
+        Sn = 10^(-Info.noiseFloor/10) * numRawLines * Info.numUsedSamples * (1-pi/4);
+        Sf = max(abs(FringesCalib).^2-Sn,0);
+        W = Sf./(Sf+Sn); % Your filter design
+        FringesCalib = W.*FringesCalib;
+    end
+
+    % IFFT and noise-preserving scaling
+    fringesCalib = sqrt(Nr/N)*ifft(ifftshift(FringesCalib,2),[],2);
+
+    % Restore the doppler phase (to give the same thing for phase stabilization)
+    fringesCalib = fringesCalib .* exp(sign*1i/kc*k0.*phir);
+end
+% end of new resampling code
+
+% % old mag-phase resampling
+% if Info.doResampleB && numRawLines ~= Info.numImgLines && any(diff(Info.resampTraceB(firstRawLine:firstRawLine+numRawLines-1))~=1)
+%     magImgCalib = sqrt(abs(imgCalib).^2);
+%     phImgCalib = imgCalib./magImgCalib;
+%     phImgCalib(magImgCalib == 0) = 1;
+% 
+%     magImgCalib = interp1(Info.resampTraceB(firstRawLine:lastRawLine).', magImgCalib.', ...
+%         (lineShift+1:lineShift+Info.numImgLines).', 'linear', 0).';
+%     phImgCalib = interp1(Info.resampTraceB(firstRawLine:lastRawLine).', phImgCalib.', ...
+%         (lineShift+1:lineShift+Info.numImgLines).', 'linear', 0).';   
+% 
+%     phImgCalib = phImgCalib./sqrt(abs(phImgCalib).^2);
+%     phImgCalib(isnan(phImgCalib)) = 0;
+% 
+%     imgCalib = magImgCalib.*phImgCalib;
+%     fringesCalib = fft(imgCalib);
+% end
+% % end of old resampling
+
+fringesResult = zeros(Info.numFTSamples, Info.numImgLines, 'like', fringesCalib);
+
+if Info.FDFlip
+    fringesResult(1:Info.numUsedSamples,:) = fringesCalib;
+else
+    fringesResult(end-Info.numUsedSamples+1:end,:) = fringesCalib;
+end
+
+end
+
+function L = evalDisp(fid, vol, subvol, dispCompParam, Info)
+
+[frameShift, firstRawLine, numRawLines] = subvol2Shifts(subvol, Info);
+
+Info.dispCompParam = dispCompParam;
+
+kDisp = linspace(-1 + 2/Info.numUsedSamples, 1, Info.numUsedSamples).';
+Info.dispComp = Info.dispComp.*exp(-1i*(Info.dispCompParam(1)*kDisp.^2 + Info.dispCompParam(2)*kDisp.^3));
+Info.calib = Info.dispComp.*Info.spectralWindow;
+
+fringes = processFrame(fid, vol, frameShift+floor(Info.numImgFrames/2)+1, firstRawLine, numRawLines, Info);
+
+img = ifft(fringes);
+img = img(1:Info.numImgPixels,:);
+
+absImg = abs(img);
+L = mean(absImg,'all')^2;
+
+figure(2)
+imagesc(20*log10(absImg)-Info.noiseFloor,[0 40]); colormap gray;
+title(sprintf('Coeffs: %.2f, %.2f, Metric: %.2f', dispCompParam(1), dispCompParam(2), L));
+pause(0.05);
+
+end
+
+function [frameShift, firstRawLine, numRawLines] = subvol2Shifts(subvol, Info)
+
+% line and frame shifts in resampled coordinates
+[m, n] = ind2sub(Info.subdivFactors,subvol);
+
+frameShift = Info.centerY(n) - round(Info.numImgFrames/2);
+lineShift = Info.centerX(m) - round(Info.numImgLines/2);
+
+if Info.doResampleB
+    % find corresponding raw coordinates
+    if all(Info.resampTraceB(2:end) > lineShift + 1)
+        firstRawLine = 1;
+    elseif any(Info.resampTraceB(2:end) > lineShift + 1)
+        firstRawLine = find(Info.resampTraceB > lineShift + 1, 1, 'first') - 1;
+    else
+        firstRawLine = NaN;
+    end
+
+    if all(Info.resampTraceB(1:end-1) < lineShift + Info.numImgLines)
+        lastRawLine = Info.numScanLines;
+    elseif any(Info.resampTraceB(1:end-1) < lineShift + Info.numImgLines)
+        lastRawLine = find(Info.resampTraceB < lineShift + Info.numImgLines, 1, 'last') + 1;
+    else
+        lastRawLine = NaN;
+    end
+    numRawLines = lastRawLine - firstRawLine + 1;
+else
+    firstRawLine = lineShift + 1;
+    numRawLines = Info.numImgLines;
+end
+
+end

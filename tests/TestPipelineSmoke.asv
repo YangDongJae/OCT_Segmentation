@@ -1,0 +1,26 @@
+classdef TestPipelineSmoke < matlab.unittest.TestCase
+    methods(Test)
+        function runOneSubvol(t)
+            rng(1);
+
+            % Resolve fixture path robustly (works regardless of current folder)
+            thisFile   = mfilename('E:\Retina CDAC Data\SH\eye1.data');
+            testsDir   = fileparts(thisFile);
+            infoPath   = mfilename('E:\Retina CDAC Data\SH\eye1_info.map');
+
+            S = load(infoPath);
+            Info = S.Info;
+
+            io  = adapters.DataIOFromRaw();
+            ps  = adapters.PhaseStabilizerFunc();
+            seg = adapters.SegmenterFunc();
+            cao = adapters.CAOFunc();
+            isam= adapters.ISAMFunc();
+
+            P = core.Pipeline(Info, io, ps, seg, cao, isam);
+            P.run("tests/fixtures/demo", 1, 1);  % adjust if your demo file is elsewhere
+
+            t.verifyTrue(true);  % reached end without errors
+        end
+    end
+end
