@@ -63,6 +63,7 @@ dirStructure.cao_linear = fullfile(dataPath, 'processed', 'cao', 'linear');
 dirStructure.cao_linear_r2 = fullfile(dataPath, 'processed', 'cao', 'linear_r2');
 dirStructure.cao_quad_xy = fullfile(dataPath, 'processed', 'cao', 'quad_xy');
 dirStructure.layers = fullfile(dataPath, 'processed', 'layers');
+dirStructure.phase_stab = fullfile(dataPath, 'processed', 'phase_stab');
 
 % Metadata 디렉토리
 dirStructure.metadata = fullfile(dataPath, 'metadata');
@@ -125,6 +126,10 @@ paths.cao_quad_xy = fullfile(dirStructure.cao_quad_xy, ...
 % 레이어 세그멘테이션 결과 경로
 paths.layers = fullfile(dirStructure.layers, ...
     sprintf('%s_Int_%s_Layers.mat', datasetPrefix, scanFrameSuffix));
+
+% Phase stabilization cache 경로
+paths.phaseStab = fullfile(dirStructure.phase_stab, ...
+    sprintf('%s_PhaseStab_%s.mat', datasetPrefix, scanFrameSuffix));
 
 % 메타데이터 경로
 paths.info = fullfile(dirStructure.metadata, ...

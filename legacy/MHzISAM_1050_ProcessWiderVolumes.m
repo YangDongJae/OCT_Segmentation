@@ -132,8 +132,24 @@ for frame = 1:Info.numImgFrames
 end
 fprintf(repmat('\b', [1,numel(str)]));
 
-% Remove bulk motion/galvo scan phase
-fringes = stabilizePhase(fringes, Info);
+% Remove bulk motion/galvo scan phase (with caching)
+if exist(paths.phaseStab, 'file')
+    fprintf('Loading cached phase stabilization data...\n');
+    phaseStabData = load(paths.phaseStab, 'phaseStabData');
+    phaseStabData = phaseStabData.phaseStabData;
+    ramp3 = reshape(phaseStabData.ramp, [], 1, 1);  % [U x 1 x 1]
+    % Apply X correction
+    cumX_reshaped = reshape(phaseStabData.cumX, 1, [], 1);  % [1 x NX x 1]
+    fringes = fringes .* exp(-1i * ramp3 .* cumX_reshaped);
+    % Apply Y correction (total of both passes)
+    cumY_reshaped = reshape(phaseStabData.cumY_total, 1, 1, []);  % [1 x 1 x NY]
+    fringes = fringes .* exp(-1i * ramp3 .* cumY_reshaped);
+    fprintf('Phase stabilization loaded from cache.\n');
+else
+    [fringes, phaseStabData] = stabilizePhase(fringes, Info);
+    fprintf('Saving phase stabilization data...\n');
+    save(paths.phaseStab, 'phaseStabData', '-v7.3');
+end
 
 img = ifft(fringes);
 img = img(1:Info.numImgPixels,:,:);

@@ -1,4 +1,4 @@
-function fringes = stabilizePhase(fringes, Info)
+function [fringes, phaseStabData] = stabilizePhase(fringes, Info)
 % stabilizePhase
 
 % ---- figure ----
@@ -75,6 +75,7 @@ pause(0.01);
 
 fprintf(repmat('\b', [1,numel(str)]));
 
+cumY_total = zeros(NY,1);
 for rep = 1:2
     str = sprintf('Stabilizing Phase Y %d/2', rep);
     fprintf('%s', str);
@@ -125,6 +126,9 @@ for rep = 1:2
     cumY(2:end) = cumsum(dphiY);
     cumY = cumY - cumY(ceil(NY/2));
 
+    % Accumulate total Y correction across passes
+    cumY_total = cumY_total + cumY;
+
     % Apply Y correction
     % cumYarr: [1 x 1 x NY]
     cumYarr = reshape(cumY, 1, 1, []);
@@ -146,6 +150,13 @@ figure(200);
 subplot(2,1,1); hold off;
 subplot(2,1,2); hold off;
 pause(0.01);
+
+% Pack output struct for caching
+phaseStabData.cumX       = cumX;
+phaseStabData.cumY_total = cumY_total;
+phaseStabData.dphiX      = dphiX;
+phaseStabData.dphiY      = dphiY;
+phaseStabData.ramp       = ramp;
 
 end
 
