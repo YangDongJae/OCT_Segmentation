@@ -10,6 +10,11 @@ if ~isfield(Info, 'thrEdge'),        Info.thrEdge          = 5; end   % + edge o
 if ~isfield(Info, 'dBRange'),        Info.dBRange          = 40; end
 if ~isfield(Info, 'segmentFigureOn'), Info.segmentFigureOn = false; end
 
+% ISOS_offset outlier clipping (Method L)
+if ~isfield(Info, 'mL_isosOffsetClip'),    Info.mL_isosOffsetClip    = false; end
+if ~isfield(Info, 'mL_clipMADmult'),       Info.mL_clipMADmult       = 3;     end  % MAD multiplier for outlier threshold
+if ~isfield(Info, 'mL_medfiltKernel'),     Info.mL_medfiltKernel     = [5 5]; end  % medfilt2 kernel for replacement values
+
 %% 1) Initial layers
 [ILM, NFL, ISOS_pre] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY]);
 [L, W, H] = size(intImg);
@@ -72,6 +77,21 @@ for f = 1:H
 
     % RPE: *last* strong *negative* edge
     RPE_offset(:,f) = detectClosestPeaksFromEdges(V, -1, Info.thrEdge, winHalf);
+end
+
+%% 5b) Method L: ISOS_offset outlier clipping (median + MAD hybrid)
+if Info.mL_isosOffsetClip
+    medVal = median(ISOS_offset(:), 'omitnan');
+    madVal = 1.4826 * median(abs(ISOS_offset(:) - medVal), 'omitnan');
+    clipThresh = Info.mL_clipMADmult * madVal;
+    outlierMask = abs(ISOS_offset - medVal) > clipThresh;
+    % Replace outliers with local median (preserves valid local variation)
+    ISOS_offset_med = medfilt2(ISOS_offset, Info.mL_medfiltKernel, 'symmetric');
+    nOutliers = sum(outlierMask(:));
+    ISOS_offset(outlierMask) = ISOS_offset_med(outlierMask);
+    fprintf('  [MethodL] ISOS_offset clip: median=%.2f MAD=%.2f thresh=%.2f outliers=%d (%.1f%%)',...
+        medVal, madVal, clipThresh, nOutliers, 100*nOutliers/numel(ISOS_offset));
+    fprintf(' -> replaced with medfilt2(%s)\n', mat2str(Info.mL_medfiltKernel));
 end
 
 % Map back to original coords and clamp
