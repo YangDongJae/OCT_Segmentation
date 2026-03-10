@@ -10,8 +10,40 @@ if ~isfield(Info, 'thrEdge'),        Info.thrEdge          = 5; end   % + edge o
 if ~isfield(Info, 'dBRange'),        Info.dBRange          = 40; end
 if ~isfield(Info, 'segmentFigureOn'), Info.segmentFigureOn = false; end
 
-%% 1) Initial layers
-[ILM, NFL, ISOS_pre] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY]);
+% Focus compensation (Method N): correct confocal gate roll-off
+if ~isfield(Info, 'mN_focusComp'),   Info.mN_focusComp   = false; end  % enable confocal gate correction
+if ~isfield(Info, 'mN_zR_mm'),       Info.mN_zR_mm       = 0.15;  end  % Rayleigh range (mm)
+if ~isfield(Info, 'mN_compFloor'),   Info.mN_compFloor   = 0.05;  end  % minimum envelope value (avoid /0)
+
+%% 0b) Confocal gate focus compensation
+% When the optical focus sits above ISOS (e.g. at GCL), signal drops with
+% depth.  Estimating a Gaussian confocal envelope and dividing it out
+% gives fastILMISOS a stronger ISOS edge to detect.
+L = size(intImg, 1);
+
+if Info.mN_focusComp
+    % Estimate focus depth from mean axial intensity profile
+    avgProfile = squeeze(mean(mean(intImg, 2), 3));   % L x 1
+    [~, zFocus] = max(avgProfile);
+
+    % Gaussian confocal envelope
+    zR_px = Info.mN_zR_mm / Info.depthPerPixel;
+    zVec = (1:L)';
+    confocalEnv = exp(-((zVec - zFocus).^2) / (2 * zR_px^2));
+    confocalEnv = max(confocalEnv, Info.mN_compFloor);
+
+    % Compensate (broadcast L x 1 x 1 over L x W x H)
+    intImgComp = intImg ./ reshape(confocalEnv, [], 1, 1);
+
+    fprintf('  [FocusComp] zFocus=%d (%.0f um)  zR=%.1f px (%.0f um)  compAtDepth512=%.3f\n', ...
+        zFocus, zFocus*Info.depthPerPixel*1e3, ...
+        zR_px, Info.mN_zR_mm*1e3, confocalEnv(end));
+else
+    intImgComp = intImg;
+end
+
+%% 1) Initial layers  (use focus-compensated image for better ISOS_pre)
+[ILM, NFL, ISOS_pre] = fastILMISOS(intImgComp, [Info.sigmaZ Info.sigmaX Info.sigmaY]);
 [L, W, H] = size(intImg);
 
 %%

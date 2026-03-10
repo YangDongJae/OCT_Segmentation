@@ -163,6 +163,11 @@ if doSegmentation
         [ILM, NFL, ISOS, RPE] = segmentPRLNFL(abs(img).^2,Info);
         save(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
     end
+
+    % Save debug images: en-face projections + B-scan overlays
+    if isfield(Info, 'saveDebugImages') && Info.saveDebugImages
+        saveSegmentationDebug(img, ILM, NFL, ISOS, RPE, Info, paths);
+    end
 end
 
 if Info.segmentOnly
@@ -515,6 +520,79 @@ end
 fprintf(repmat('\b', [1,numel(str)]));
 
 fclose(fid);
+end
+
+%% Debug Image Saving
+function saveSegmentationDebug(img, ILM, NFL, ISOS, RPE, Info, paths)
+% Save en-face projections and B-scan overlay images for segmentation debug.
+%   - En-face PRL (ISOS → mid RPE) and RNFL (ILM → NFL)
+%   - B-scan overlays (10 evenly-spaced frames) with layer lines
+
+    [L, W, H] = size(img);
+    intImg = abs(img).^2;
+
+    % === En-face: PRL (ISOS → midpoint of ISOS−RPE) ===
+    PRLstart = max(1, floor(min(ISOS(:))));
+    PRLend   = min(L, ceil(max(RPE(:))));
+    if PRLend > PRLstart
+        sqrtSlab = permute(sqrt(abs(img(PRLstart:PRLend,:,:))), [2 3 1]);
+        ISOSs = ISOS - PRLstart + 1;
+        RPEs  = RPE  - PRLstart + 1;
+        enFace = projBtwnLayers(sqrtSlab, ISOSs, (ISOSs + RPEs)/2);
+        ef16 = uint16(enFace / 10^(Info.dBRange/40) * 65535);
+        if exist(paths.enface_prl,'file'), delete(paths.enface_prl); end
+        imwrite(ef16.', paths.enface_prl);
+        fprintf('  [Debug] En-face PRL saved\n');
+    end
+
+    % === En-face: RNFL (ILM → NFL) ===
+    ILMstart = max(1, floor(min(ILM(:))));
+    NFLend   = min(L, ceil(max(NFL(:))));
+    if NFLend > ILMstart
+        absSlab = permute(abs(img(ILMstart:NFLend,:,:)), [2 3 1]);
+        ILMs = ILM - ILMstart + 1;
+        NFLs = NFL - ILMstart + 1;
+        enFace = projBtwnLayers(absSlab, ILMs, NFLs);
+        ef16 = uint16(20*log10(max(enFace,eps))/Info.dBRange*65535);
+        if exist(paths.enface_rnfl,'file'), delete(paths.enface_rnfl); end
+        imwrite(ef16.', paths.enface_rnfl);
+        fprintf('  [Debug] En-face RNFL saved\n');
+    end
+
+    % === B-scan overlays (layer lines on dB image) ===
+    segDir = fullfile(Info.root, 'data', 'images', 'seg_debug');
+    if ~exist(segDir, 'dir'), mkdir(segDir); end
+
+    nF = min(10, H);
+    fIdx = unique(round(linspace(1, H, nF)));
+    xIdx = (1:W)';
+
+    for fi = 1:numel(fIdx)
+        f = fIdx(fi);
+        % dB-scale B-scan → uint8 grayscale
+        bscan = uint8(max(min(10*log10(intImg(:,:,f)+1) / Info.dBRange * 255, 255), 0));
+        R = bscan; G = bscan; B = bscan;
+
+        % Layer data and colors: ILM(red) NFL(green) ISOS(yellow) RPE(cyan)
+        layers = {ILM(:,f), NFL(:,f), ISOS(:,f), RPE(:,f)};
+        colors = {[255 50 50], [50 255 50], [255 255 0], [0 255 255]};
+
+        for li = 1:4
+            zi = round(layers{li});
+            c  = colors{li};
+            for dz = -1:1
+                z = max(1, min(L, zi + dz));
+                idx = sub2ind([L W], z, xIdx);
+                R(idx) = c(1); G(idx) = c(2); B(idx) = c(3);
+            end
+        end
+
+        fname = fullfile(segDir, sprintf('d%d_%02d_%02d_f%04d.png', ...
+            paths.datasetId, paths.vol, paths.subvol, f));
+        imwrite(cat(3, R, G, B), fname);
+    end
+
+    fprintf('  [Debug] %d B-scan overlays saved to seg_debug/\n', numel(fIdx));
 end
 
 %% Frame Processing

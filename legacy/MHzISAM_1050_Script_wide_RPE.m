@@ -7,7 +7,7 @@ clc;
 root = 'D:\260122';
 % Info 파일을 calibration 폴더에서 로드
 load(fullfile(root, 'cal\info.mat'),'Info');
-fileNames = {};
+fileNames = {'d2.data','d4.data','d5.data'};
 
 % 데이터 파일이 있는 디렉토리 (새 구조)
 dataConfigDir = fullfile(root, 'data', 'raw', 'config');
@@ -17,7 +17,7 @@ Info.numScanLines = 168*16;
 Info.numFlybackLines = (272-168)*16;
 Info.numScanFrames = 2000;
 Info.numFlybackFrames = 3;
-Info.numVolumes = 10;
+Info.numVolumes = 1;            % d2/d4/d5.data는 각 1볼륨만 포함
 Info.scanSize = [2.4 2.4]; %scan size in mm 
 
 % Line and Frame Shift Settings
@@ -51,10 +51,19 @@ Info.dispCompParam = [1.44, -0.77];
 Info.autoDisp = false;
 
 % Segmentation Parameters
-Info.segmentFigureOn = true;   % 세그멘테이션 시각화 ON
+Info.segmentFigureOn = false;  % batch 모드 — debug images로 대체
 Info.segmentSigma = [20e-3 20e-3 10e-3]; % [sx sy sz] in mm
 Info.GCLprct = [80 100];
 Info.segmentOnly = true;       % true: 세그멘테이션만 수행 후 종료
+
+% ====== Focus compensation (Method N) ======
+% Confocal gate roll-off correction: focus is at GCL, so ISOS signal is weak
+Info.mN_focusComp   = true;    % enable confocal gate compensation
+Info.mN_zR_mm       = 0.15;   % Rayleigh range (mm) — tune if needed
+Info.mN_compFloor   = 0.05;   % minimum envelope (prevent div-by-zero)
+
+% ====== Debug image saving ======
+Info.saveDebugImages = true;   % save en-face + B-scan overlay images
 
 % Computational Adaptive Optics Settings
 Info.CAOenable = false;        % CAO 비활성화
