@@ -89,6 +89,8 @@ for vol = vols
     % Main processing
     for subvol = subvols
         Info = processAndSaveSubvol(dFileName, vol, subvol, Info);
+        close all hidden;
+        drawnow;
     end
 end
 
@@ -109,8 +111,21 @@ end
 
 function Info = processAndSaveSubvol(dFileName, vol, subvol, Info)
 
-% 경로 유틸리티로 모든 저장 경로 생성
-paths = createDataPaths(Info.root, Info.datasetId, vol, subvol);
+% 경로 유틸리티로 모든 저장 경로 생성 (실험명 포함)
+if isfield(Info, 'experimentName') && ~isempty(Info.experimentName)
+    expName = Info.experimentName;
+else
+    expName = 'default';
+end
+paths = createDataPaths(Info.root, Info.datasetId, vol, subvol, expName);
+debugDumpCfg = buildDebugDumpConfig(paths, Info, vol, subvol);
+
+if debugDumpCfg.enabled
+    saveDebugSessionMetadata(debugDumpCfg, Info);
+    appendDebugLog(debugDumpCfg.logFile, '==== Debug dump session started ====');
+    appendDebugLog(debugDumpCfg.logFile, 'Dataset d%d | vol %d | subvol %d', Info.datasetId, vol, subvol);
+    appendDebugLog(debugDumpCfg.logFile, 'Representative frames: %s', mat2str(debugDumpCfg.frameIndices));
+end
 
 fid = fopen([dFileName '.data'],'r','l');
 
@@ -128,9 +143,16 @@ for frame = 1:Info.numImgFrames
             frame, Info.numImgFrames);
         fprintf(str);
     end
-    fringes(:,:,frame) = processFrame(fid, vol, frameShift + frame, firstRawLine, numRawLines, Info);
+    frameDumpCfg = getFrameDumpConfig(debugDumpCfg, frame);
+    fringes(:,:,frame) = processFrame(fid, vol, frameShift + frame, firstRawLine, numRawLines, Info, frameDumpCfg);
 end
 fprintf(repmat('\b', [1,numel(str)]));
+
+if debugDumpCfg.enabled
+    appendDebugLog(debugDumpCfg.logFile, 'Completed raw frame processing for %d frames.', Info.numImgFrames);
+    saveStageVolumeDump(fringes, 'fringes_pre_phase', debugDumpCfg, Info, struct( ...
+        'firstRawLine', firstRawLine, 'numRawLines', numRawLines, 'frameShift', frameShift));
+end
 
 % Remove bulk motion/galvo scan phase (with caching)
 if exist(paths.phaseStab, 'file')
@@ -151,8 +173,32 @@ else
     save(paths.phaseStab, 'phaseStabData', '-v7.3');
 end
 
+if debugDumpCfg.enabled
+    appendDebugLog(debugDumpCfg.logFile, 'Phase stabilization applied.');
+    saveStageVolumeDump(fringes, 'fringes_post_phase', debugDumpCfg, Info, phaseStabData);
+end
+
+% CumPhase 저장 (없으면 저장)
+if exist(paths.cumPhase, 'file') ~= 2
+    fprintf('Saving cumPhase to %s ...\n', paths.cumPhase);
+    save(paths.cumPhase, 'phaseStabData', '-v7.3');
+    fprintf('CumPhase saved.\n');
+else
+    fprintf('CumPhase already exists, skipping save: %s\n', paths.cumPhase);
+end
+
 img = ifft(fringes);
-img = img(1:Info.numImgPixels,:,:);
+imgFull = img;
+[img, zCropStart, zCropEnd] = cropImgDepth(img, Info);
+fprintf('Depth crop applied: %d:%d (h=%d)\n', zCropStart, zCropEnd, size(img,1));
+if debugDumpCfg.enabled
+    appendDebugLog(debugDumpCfg.logFile, 'IFFT complete. Depth crop applied: %d:%d (height=%d)', zCropStart, zCropEnd, size(img,1));
+    saveStageVolumeDump(imgFull, 'img_ifft_full', debugDumpCfg, Info, struct('zCropStart', zCropStart, 'zCropEnd', zCropEnd));
+    saveStageVolumeDump(img, 'img_ifft_cropped', debugDumpCfg, Info, struct('zCropStart', zCropStart, 'zCropEnd', zCropEnd));
+end
+if Info.segmentOnly
+    clear fringes phaseStabData;  % 메모리 해제 (segmentOnly 모드)
+end
 
 doSegmentation = Info.CAOenable || Info.ISAMenable || Info.saveFlattened || Info.segmentOnly;
 
@@ -160,17 +206,35 @@ if doSegmentation
     if exist(paths.layers, 'file') && ~Info.segmentOnly
         load(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
     else
-        [ILM, NFL, ISOS, RPE] = segmentPRLNFL(abs(img).^2,Info);
+        Info.segDebugDir = paths.seg_debug_dir;
+        Info.segDebugPrefix = paths.seg_debug_prefix;
+        Info.currentVol = vol;
+        Info.currentSubvol = subvol;
+        intImg = abs(img).^2;
+        if debugDumpCfg.enabled
+            saveStageVolumeDump(intImg, 'intensity_for_segmentation', debugDumpCfg, Info, struct('domain', 'abs(img).^2'));
+            appendDebugLog(debugDumpCfg.logFile, 'Segmentation input intensity prepared.');
+        end
+        [ILM, NFL, ISOS, RPE] = segmentPRLNFL(intImg,Info);
         save(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
+        clear intImg;
+
+        % Save segmentation debug images (3 representative frames)
+        saveSegmentationDebugImages(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol);
     end
 
-    % Save debug images: en-face projections + B-scan overlays
-    if isfield(Info, 'saveDebugImages') && Info.saveDebugImages
-        saveSegmentationDebug(img, ILM, NFL, ISOS, RPE, Info, paths);
-    end
+    % B-scan with segmentation overlay (실험별 bscan 디렉토리)
+    saveBscanOverlay(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol);
+
+    % ISOS / RPE en-face 이미지 저장 (실험별 enface 디렉토리)
+    saveISOSRPEEnface(img, ISOS, RPE, paths, Info, vol, subvol);
 end
 
 if Info.segmentOnly
+    clear img imgFull ILM NFL ISOS RPE fringes phaseStabData intImg;
+    close all hidden;
+    drawnow;
+    fclose(fid);
     return;
 end
 
@@ -231,7 +295,7 @@ end
 if doSegmentation
 
     ILMstart = max(1,floor(min(ILM(:))));
-    ILMend = min(Info.numImgPixels, ceil(max(NFL(:))));
+    ILMend = min(size(img,1), ceil(max(NFL(:))));
 
     ISOSmean = round(mean(ISOS(:),'omitnan'));
     RPEmean = round(mean(RPE(:),'omitnan'));
@@ -414,7 +478,7 @@ if Info.ISAMenable
     fringes = resampleISAM(fringes, Info.zfMap(vol),Info,'y');
 
     img = ifft(ifft(ifft(fringes,[],3),[],2),[],1);
-    img = img(1:Info.numImgPixels,:,:);
+    [img, ~, ~] = cropImgDepth(img, Info);
 
     % Save PRL after ISAM
     if Info.CAOenable && Info.CAOsaveProgress
@@ -485,7 +549,7 @@ for frame = 1:Info.numImgFrames
 
         if doSegmentation
             if Info.saveFlattened
-                absImgLogFlat = shiftImageDFT(absImgLog,Info.numImgPixels/2-RPE(:,frame));
+                absImgLogFlat = shiftImageDFT(absImgLog,size(img,1)/2-RPE(:,frame));
                 absImgLogFlat_uint16 = uint16(absImgLogFlat/Info.dBRange*(2^16-1));
                 imwrite(absImgLogFlat_uint16, paths.img_flattened, 'writemode', 'append');
             end
@@ -522,81 +586,12 @@ fprintf(repmat('\b', [1,numel(str)]));
 fclose(fid);
 end
 
-%% Debug Image Saving
-function saveSegmentationDebug(img, ILM, NFL, ISOS, RPE, Info, paths)
-% Save en-face projections and B-scan overlay images for segmentation debug.
-%   - En-face PRL (ISOS → mid RPE) and RNFL (ILM → NFL)
-%   - B-scan overlays (10 evenly-spaced frames) with layer lines
-
-    [L, W, H] = size(img);
-    intImg = abs(img).^2;
-
-    % === En-face: PRL (ISOS → midpoint of ISOS−RPE) ===
-    PRLstart = max(1, floor(min(ISOS(:))));
-    PRLend   = min(L, ceil(max(RPE(:))));
-    if PRLend > PRLstart
-        sqrtSlab = permute(sqrt(abs(img(PRLstart:PRLend,:,:))), [2 3 1]);
-        ISOSs = ISOS - PRLstart + 1;
-        RPEs  = RPE  - PRLstart + 1;
-        enFace = projBtwnLayers(sqrtSlab, ISOSs, (ISOSs + RPEs)/2);
-        ef16 = uint16(enFace / 10^(Info.dBRange/40) * 65535);
-        if exist(paths.enface_prl,'file'), delete(paths.enface_prl); end
-        imwrite(ef16.', paths.enface_prl);
-        fprintf('  [Debug] En-face PRL saved\n');
-    end
-
-    % === En-face: RNFL (ILM → NFL) ===
-    ILMstart = max(1, floor(min(ILM(:))));
-    NFLend   = min(L, ceil(max(NFL(:))));
-    if NFLend > ILMstart
-        absSlab = permute(abs(img(ILMstart:NFLend,:,:)), [2 3 1]);
-        ILMs = ILM - ILMstart + 1;
-        NFLs = NFL - ILMstart + 1;
-        enFace = projBtwnLayers(absSlab, ILMs, NFLs);
-        ef16 = uint16(20*log10(max(enFace,eps))/Info.dBRange*65535);
-        if exist(paths.enface_rnfl,'file'), delete(paths.enface_rnfl); end
-        imwrite(ef16.', paths.enface_rnfl);
-        fprintf('  [Debug] En-face RNFL saved\n');
-    end
-
-    % === B-scan overlays (layer lines on dB image) ===
-    segDir = fullfile(Info.root, 'data', 'images', 'seg_debug');
-    if ~exist(segDir, 'dir'), mkdir(segDir); end
-
-    nF = min(10, H);
-    fIdx = unique(round(linspace(1, H, nF)));
-    xIdx = (1:W)';
-
-    for fi = 1:numel(fIdx)
-        f = fIdx(fi);
-        % dB-scale B-scan → uint8 grayscale
-        bscan = uint8(max(min(10*log10(intImg(:,:,f)+1) / Info.dBRange * 255, 255), 0));
-        R = bscan; G = bscan; B = bscan;
-
-        % Layer data and colors: ILM(red) NFL(green) ISOS(yellow) RPE(cyan)
-        layers = {ILM(:,f), NFL(:,f), ISOS(:,f), RPE(:,f)};
-        colors = {[255 50 50], [50 255 50], [255 255 0], [0 255 255]};
-
-        for li = 1:4
-            zi = round(layers{li});
-            c  = colors{li};
-            for dz = -1:1
-                z = max(1, min(L, zi + dz));
-                idx = sub2ind([L W], z, xIdx);
-                R(idx) = c(1); G(idx) = c(2); B(idx) = c(3);
-            end
-        end
-
-        fname = fullfile(segDir, sprintf('d%d_%02d_%02d_f%04d.png', ...
-            paths.datasetId, paths.vol, paths.subvol, f));
-        imwrite(cat(3, R, G, B), fname);
-    end
-
-    fprintf('  [Debug] %d B-scan overlays saved to seg_debug/\n', numel(fIdx));
-end
-
 %% Frame Processing
-function fringesResult = processFrame(fid, vol, frame, firstRawLine, numRawLines, Info)
+function fringesResult = processFrame(fid, vol, frame, firstRawLine, numRawLines, Info, frameDumpCfg)
+
+if nargin < 7 || isempty(frameDumpCfg)
+    frameDumpCfg = struct('enabled', false);
+end
 
 if isnan(numRawLines)
     fringesResult = zeros([Info.numFTSamples, Info.numImgLines]);
@@ -610,6 +605,7 @@ lineIdx = Info.initLineShift...
 
 fseek(fid, 2*(Info.trigDelay + Info.numSamples*(lineIdx-1)), 'bof');
 fringes = fread(fid, [Info.numSamples, numRawLines], 'uint16=>double');
+fringesRaw = fringes;
 fringes = fringes(Info.usedSamples,:);
 
 % Background Subtraction
@@ -742,6 +738,28 @@ else
     fringesResult(end-Info.numUsedSamples+1:end,:) = fringesCalib;
 end
 
+if frameDumpCfg.enabled
+    debugStages = struct();
+    debugStages.raw_uint16 = uint16(fringesRaw);
+    debugStages.used_samples = single(fringes);
+    debugStages.background_subtracted = single(fringesBS);
+    debugStages.calibrated_fringe = complex(single(real(fringesCalib)), single(imag(fringesCalib)));
+    debugStages.img_calib = complex(single(real(imgCalib)), single(imag(imgCalib)));
+    debugStages.fringes_result = complex(single(real(fringesResult)), single(imag(fringesResult)));
+    debugStages.stats = struct( ...
+        'raw', computeStageStats(fringesRaw), ...
+        'used', computeStageStats(fringes), ...
+        'background_subtracted', computeStageStats(fringesBS), ...
+        'calibrated_fringe', computeStageStats(fringesCalib), ...
+        'img_calib', computeStageStats(imgCalib), ...
+        'fringes_result', computeStageStats(fringesResult));
+    debugStages.lineIdx = lineIdx;
+    debugStages.firstRawLine = firstRawLine;
+    debugStages.numRawLines = numRawLines;
+    debugStages.globalFrame = frame;
+    saveFrameDump(frameDumpCfg, debugStages);
+end
+
 end
 
 function L = evalDisp(fid, vol, subvol, dispCompParam, Info)
@@ -757,7 +775,7 @@ Info.calib = Info.dispComp.*Info.spectralWindow;
 fringes = processFrame(fid, vol, frameShift+floor(Info.numImgFrames/2)+1, firstRawLine, numRawLines, Info);
 
 img = ifft(fringes);
-img = img(1:Info.numImgPixels,:);
+[img, ~, ~] = cropImgDepth(img, Info);
 
 absImg = abs(img);
 L = mean(absImg,'all')^2;
@@ -766,6 +784,28 @@ figure(2)
 imagesc(20*log10(absImg)-Info.noiseFloor,[0 40]); colormap gray;
 title(sprintf('Coeffs: %.2f, %.2f, Metric: %.2f', dispCompParam(1), dispCompParam(2), L));
 pause(0.05);
+
+end
+
+function [img, zStart, zEnd] = cropImgDepth(img, Info)
+
+if ~isfield(Info, 'imgPixelsStart') || isempty(Info.imgPixelsStart)
+    zStart = 1;
+else
+    zStart = max(1, round(Info.imgPixelsStart));
+end
+
+if ~isfield(Info, 'numImgPixels') || isempty(Info.numImgPixels)
+    zEnd = size(img,1);
+else
+    zEnd = min(size(img,1), zStart + round(Info.numImgPixels) - 1);
+end
+
+if zEnd < zStart
+    error('Invalid z crop range: start=%d end=%d', zStart, zEnd);
+end
+
+img = img(zStart:zEnd,:,:);
 
 end
 
@@ -800,4 +840,387 @@ else
     numRawLines = Info.numImgLines;
 end
 
+end
+
+%% Save Segmentation Debug Images (3 frames per subvolume)
+function saveSegmentationDebugImages(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol)
+% Saves 3 representative frames (start, middle, end) with segmentation overlay
+% as PNG images for debug/verification purposes
+
+[~, W, H] = size(img);
+
+% Select 3 representative frame indices (start, middle, end)
+frameIndices = round([1, H/2, H]);
+frameIndices = max(1, min(H, frameIndices));  % Clamp to valid range
+frameLabels = {'start', 'mid', 'end'};
+
+fprintf('Saving segmentation debug images for vol %d, subvol %d...\n', vol, subvol);
+
+for i = 1:3
+    f = frameIndices(i);
+
+    % Create figure (invisible to avoid UI flicker)
+    fig = figure('Visible', 'off', 'Position', [100, 100, 1200, 800]);
+
+    % Subplot 1: B-scan with all layers
+    subplot(2,2,[1,3]);
+    absImg = abs(img(:,:,f));
+    absImgLog = 20*log10(absImg + eps);
+    imagesc(absImgLog, [Info.noiseFloor, Info.noiseFloor + Info.dBRange]);
+    colormap(gca, 'gray'); hold on;
+
+    % Plot segmentation layers
+    plot(1:W, ILM(:,f), 'r-', 'LineWidth', 1.5, 'DisplayName', 'ILM');
+    plot(1:W, NFL(:,f), 'g-', 'LineWidth', 1.5, 'DisplayName', 'NFL');
+    plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.5, 'DisplayName', 'ISOS');
+    plot(1:W, RPE(:,f), 'c-', 'LineWidth', 2.0, 'DisplayName', 'RPE');
+
+    legend('Location', 'northeast', 'FontSize', 8);
+    title(sprintf('Vol %d | Subvol %d | Frame %d/%d (%s)', vol, subvol, f, H, frameLabels{i}), 'FontSize', 12);
+    xlabel('A-scan'); ylabel('Depth (pixels)');
+    axis tight; hold off;
+
+    % Subplot 2: Layer distances (ISOS-RPE thickness)
+    subplot(2,2,2);
+    thickness_ISOS_RPE = RPE(:,f) - ISOS(:,f);
+    plot(1:W, thickness_ISOS_RPE, 'm-', 'LineWidth', 1.5);
+    title(sprintf('ISOS-RPE Distance (mean: %.1f px)', mean(thickness_ISOS_RPE)));
+    xlabel('A-scan'); ylabel('Distance (pixels)');
+    xlim([1 W]);
+    grid on;
+
+    % Subplot 3: Intensity along RPE layer
+    subplot(2,2,4);
+    projRange = 5;
+    enFaceSlice = zeros(W, 1);
+    for x = 1:W
+        rpeIdx = round(RPE(x, f));
+        zMin = max(1, rpeIdx - projRange);
+        zMax = min(size(img,1), rpeIdx + projRange);
+        enFaceSlice(x) = mean(abs(img(zMin:zMax, x, f)));
+    end
+    plot(1:W, 20*log10(enFaceSlice + eps), 'b-', 'LineWidth', 1.0);
+    title('Intensity along RPE (\pm5 px)');
+    xlabel('A-scan'); ylabel('Intensity (dB)');
+    xlim([1 W]);
+    grid on;
+
+    % Add overall title
+    sgtitle(sprintf('Segmentation Debug: Dataset %d | Vol %d | Subvol %d', ...
+        paths.datasetId, vol, subvol), 'FontSize', 14, 'FontWeight', 'bold');
+
+    % Save as PNG
+    outputFile = sprintf('%s_frame%04d_%s.png', paths.seg_debug_prefix, f, frameLabels{i});
+    exportgraphics(fig, outputFile, 'Resolution', 150);
+
+    % Close figure
+    close(fig);
+end
+
+fprintf('Segmentation debug images saved to: %s\n', paths.seg_debug_dir);
+end
+
+%% Save B-scan with Segmentation Overlay (every N-th frame)
+function saveBscanOverlay(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol)
+% B-scan 이미지에 세그멘테이션 라인을 오버레이하여 PNG로 저장
+% 매 skipN번째 프레임마다 저장 (기본 50프레임 간격)
+
+[~, W, H] = size(img);
+
+skipN = 50;  % 50프레임마다 1장 저장
+frameIndices = 1:skipN:H;
+
+fprintf('Saving %d B-scan overlay images for vol %d, subvol %d...\n', ...
+    length(frameIndices), vol, subvol);
+
+for idx = 1:length(frameIndices)
+    f = frameIndices(idx);
+
+    % Create figure (invisible)
+    fig = figure('Visible', 'off', 'Position', [100, 100, 1400, 500]);
+
+    absImg = abs(img(:,:,f));
+    absImgLog = 20*log10(absImg + eps);
+    imagesc(absImgLog, [Info.noiseFloor, Info.noiseFloor + Info.dBRange]);
+    colormap(gca, 'gray'); hold on;
+
+    % Segmentation layer overlay
+    plot(1:W, ILM(:,f),  'r-', 'LineWidth', 1.2, 'DisplayName', 'ILM');
+    plot(1:W, NFL(:,f),  'g-', 'LineWidth', 1.2, 'DisplayName', 'NFL');
+    plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.2, 'DisplayName', 'ISOS');
+    plot(1:W, RPE(:,f),  'c-', 'LineWidth', 1.5, 'DisplayName', 'RPE');
+
+    legend('Location', 'northeast', 'FontSize', 7);
+    title(sprintf('[%s] d%d | Vol%d Sub%d | Frame %d/%d', ...
+        paths.experimentName, paths.datasetId, vol, subvol, f, H), 'FontSize', 10);
+    xlabel('A-scan'); ylabel('Depth (px)');
+    axis tight; hold off;
+
+    % Save as PNG
+    outputFile = sprintf('%s_frame%04d.png', paths.bscan_prefix, f);
+    exportgraphics(fig, outputFile, 'Resolution', 120);
+    close(fig);
+end
+
+fprintf('B-scan overlay images saved to: %s\n', paths.bscan_dir);
+end
+
+%% Save ISOS and RPE En-face Images
+function saveISOSRPEEnface(img, ISOS, RPE, paths, Info, vol, subvol)
+% ISOS와 RPE 레이어 기준 en-face 프로젝션 이미지 저장
+%   1) ISOS en-face: ISOS 레이어 중심 ±2 pixel 평균 프로젝션
+%   2) RPE en-face:  RPE 레이어 중심 ±2 pixel 평균 프로젝션
+
+fprintf('Saving ISOS/RPE en-face images for vol %d, subvol %d...\n', vol, subvol);
+
+[Nz, Nx, Ny] = size(img);
+absImg = abs(img);
+
+% --- ISOS en-face: ISOS ± 2 pixel 평균 ---
+halfW = 2;
+enFaceISOS = zeros(Nx, Ny);
+for y = 1:Ny
+    for x = 1:Nx
+        zCenter = round(ISOS(x, y));
+        if isnan(zCenter) || zCenter < 1 || zCenter > Nz
+            continue;
+        end
+        zLo = max(1, zCenter - halfW);
+        zHi = min(Nz, zCenter + halfW);
+        enFaceISOS(x, y) = mean(absImg(zLo:zHi, x, y));
+    end
+end
+
+% --- RPE en-face: RPE ± 2 pixel 평균 ---
+enFaceRPE = zeros(Nx, Ny);
+for y = 1:Ny
+    for x = 1:Nx
+        zCenter = round(RPE(x, y));
+        if isnan(zCenter) || zCenter < 1 || zCenter > Nz
+            continue;
+        end
+        zLo = max(1, zCenter - halfW);
+        zHi = min(Nz, zCenter + halfW);
+        enFaceRPE(x, y) = mean(absImg(zLo:zHi, x, y));
+    end
+end
+
+% dB 변환 및 uint16 스케일링
+enFaceISOS_dB = 20*log10(enFaceISOS + eps);
+enFaceRPE_dB  = 20*log10(enFaceRPE + eps);
+
+enFaceISOS_uint16 = uint16(max(enFaceISOS_dB, 0) / Info.dBRange * 65535);
+enFaceRPE_uint16  = uint16(max(enFaceRPE_dB, 0) / Info.dBRange * 65535);
+
+% 파일 존재 시 삭제 (기존 파일 덮어쓰기)
+if exist(paths.enface_isos, 'file'), delete(paths.enface_isos); end
+if exist(paths.enface_rpe, 'file'),  delete(paths.enface_rpe);  end
+
+imwrite(enFaceISOS_uint16.', paths.enface_isos);
+imwrite(enFaceRPE_uint16.',  paths.enface_rpe);
+
+fprintf('  ISOS en-face saved: %s  (size: %dx%d)\n', paths.enface_isos, Nx, Ny);
+fprintf('  RPE  en-face saved: %s  (size: %dx%d)\n', paths.enface_rpe,  Nx, Ny);
+
+end
+
+function cfg = buildDebugDumpConfig(paths, Info, vol, subvol)
+cfg = struct();
+cfg.enabled = isfield(Info, 'debugDumpOn') && Info.debugDumpOn;
+cfg.datasetId = Info.datasetId;
+cfg.vol = vol;
+cfg.subvol = subvol;
+cfg.rawDir = paths.raw_dump_dir;
+cfg.stageDir = paths.stage_dump_dir;
+cfg.segDebugDir = paths.seg_debug_dir;
+cfg.rawPrefix = paths.raw_dump_prefix;
+cfg.stagePrefix = paths.stage_dump_prefix;
+cfg.logFile = paths.debug_log;
+
+if isfield(Info, 'debugDumpMaxFrames') && ~isempty(Info.debugDumpMaxFrames)
+    maxFrames = max(1, round(Info.debugDumpMaxFrames));
+else
+    maxFrames = 3;
+end
+
+cfg.frameIndices = unique(max(1, min(Info.numImgFrames, round(linspace(1, Info.numImgFrames, maxFrames)))));
+end
+
+function frameDumpCfg = getFrameDumpConfig(cfg, frame)
+frameDumpCfg = struct('enabled', false);
+
+if ~cfg.enabled
+    return;
+end
+
+if ~ismember(frame, cfg.frameIndices)
+    return;
+end
+
+frameDumpCfg = cfg;
+frameDumpCfg.enabled = true;
+frameDumpCfg.frame = frame;
+frameDumpCfg.rawMatFile = sprintf('%s_frame%04d_raw.mat', cfg.rawPrefix, frame);
+frameDumpCfg.previewFile = sprintf('%s_frame%04d_raw.png', cfg.rawPrefix, frame);
+end
+
+function saveDebugSessionMetadata(cfg, Info)
+metaFile = sprintf('%s_session.mat', cfg.stagePrefix);
+sessionMeta = struct();
+sessionMeta.datasetId = cfg.datasetId;
+sessionMeta.vol = cfg.vol;
+sessionMeta.subvol = cfg.subvol;
+sessionMeta.frameIndices = cfg.frameIndices;
+sessionMeta.timestamp = datestr(now, 30);
+sessionMeta.Info = Info;
+save(metaFile, 'sessionMeta', '-v7.3');
+
+appendDebugLog(cfg.logFile, 'Session metadata saved: %s', metaFile);
+end
+
+function saveFrameDump(frameDumpCfg, debugStages)
+save(frameDumpCfg.rawMatFile, 'debugStages', '-v7.3');
+
+fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 900]);
+
+subplot(2,3,1);
+imagesc(double(debugStages.raw_uint16)); colorbar;
+title('Raw uint16 frame'); xlabel('A-line'); ylabel('Sample');
+
+subplot(2,3,2);
+imagesc(debugStages.used_samples); colorbar;
+title('Used samples'); xlabel('A-line'); ylabel('Used sample');
+
+subplot(2,3,3);
+imagesc(debugStages.background_subtracted); colorbar;
+title('Background subtracted'); xlabel('A-line'); ylabel('Used sample');
+
+subplot(2,3,4);
+imagesc(20*log10(abs(debugStages.img_calib) + eps)); colorbar;
+title('imgCalib magnitude (dB)'); xlabel('A-line'); ylabel('Depth');
+
+subplot(2,3,5);
+imagesc(20*log10(abs(debugStages.calibrated_fringe) + eps)); colorbar;
+title('Calibrated fringe magnitude (dB)'); xlabel('A-line'); ylabel('Used sample');
+
+subplot(2,3,6);
+imagesc(20*log10(abs(debugStages.fringes_result) + eps)); colorbar;
+title('Final fringe result magnitude (dB)'); xlabel('A-line'); ylabel('FT sample');
+
+sgtitle(sprintf('Raw/stage dump | frame %d | lineIdx %d', debugStages.globalFrame, debugStages.lineIdx), 'FontWeight', 'bold');
+exportgraphics(fig, frameDumpCfg.previewFile, 'Resolution', 150);
+close(fig);
+
+appendDebugLog(frameDumpCfg.logFile, 'Saved raw dump for frame %d: %s', frameDumpCfg.frame, frameDumpCfg.rawMatFile);
+end
+
+function saveStageVolumeDump(volData, stageName, cfg, Info, extra)
+if ~cfg.enabled
+    return;
+end
+
+frameIndices = cfg.frameIndices;
+stageFile = sprintf('%s_%s.mat', cfg.stagePrefix, stageName);
+previewFile = sprintf('%s_%s.png', cfg.stagePrefix, stageName);
+
+stageDump = struct();
+stageDump.stageName = stageName;
+stageDump.frameIndices = frameIndices;
+stageDump.size = size(volData);
+stageDump.stats = computeStageStats(volData);
+stageDump.extra = extra;
+stageDump.previewFrames = cell(1, numel(frameIndices));
+
+for i = 1:numel(frameIndices)
+    f = frameIndices(i);
+    if ndims(volData) >= 3
+        stageDump.previewFrames{i} = convertForDump(volData(:,:,f));
+    else
+        stageDump.previewFrames{i} = convertForDump(volData);
+    end
+end
+
+save(stageFile, 'stageDump', '-v7.3');
+
+fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 450]);
+for i = 1:numel(frameIndices)
+    subplot(1, numel(frameIndices), i);
+    showDumpImage(stageDump.previewFrames{i}, stageName, Info);
+    title(sprintf('%s | frame %d', stageName, frameIndices(i)), 'Interpreter', 'none');
+    xlabel('A-scan'); ylabel('Depth');
+end
+sgtitle(sprintf('Stage dump: %s', stageName), 'FontWeight', 'bold', 'Interpreter', 'none');
+exportgraphics(fig, previewFile, 'Resolution', 150);
+close(fig);
+
+appendDebugLog(cfg.logFile, 'Saved stage dump: %s', stageFile);
+end
+
+function out = convertForDump(data)
+if isreal(data)
+    out = single(data);
+else
+    out = complex(single(real(data)), single(imag(data)));
+end
+end
+
+function showDumpImage(data, stageName, Info)
+if ~isreal(data)
+    imagesc(20*log10(abs(data) + eps), [getfieldwithdefault(Info, 'noiseFloor', 0), getfieldwithdefault(Info, 'noiseFloor', 0) + getfieldwithdefault(Info, 'dBRange', 40)]); %#ok<GFLD>
+    colormap(gca, 'gray'); colorbar;
+    return;
+end
+
+if contains(lower(stageName), 'intensity')
+    imagesc(10*log10(double(data) + eps), [getfieldwithdefault(Info, 'noiseFloor', 0), getfieldwithdefault(Info, 'noiseFloor', 0) + getfieldwithdefault(Info, 'dBRange', 40)]); %#ok<GFLD>
+    colormap(gca, 'gray'); colorbar;
+else
+    imagesc(double(data)); colorbar;
+end
+end
+
+function stats = computeStageStats(data)
+numelData = numel(data);
+maxSamples = 5e5;
+if numelData > maxSamples
+    idx = round(linspace(1, numelData, maxSamples));
+    dataSample = data(idx);
+else
+    dataSample = data(:);
+end
+
+if isreal(dataSample)
+    mag = double(dataSample);
+else
+    mag = abs(double(dataSample));
+end
+
+stats = struct();
+stats.min = min(mag);
+stats.max = max(mag);
+stats.mean = mean(mag);
+stats.std = std(mag);
+stats.p01 = prctile(mag, 1);
+stats.p50 = prctile(mag, 50);
+stats.p99 = prctile(mag, 99);
+end
+
+function appendDebugLog(logFile, fmt, varargin)
+fid = fopen(logFile, 'a');
+if fid == -1
+    return;
+end
+
+msg = sprintf(fmt, varargin{:});
+fprintf(fid, '[%s] %s\n', datestr(now, 'yyyy-mm-dd HH:MM:SS'), msg);
+fclose(fid);
+fprintf('[DEBUG] %s\n', msg);
+end
+
+function value = getfieldwithdefault(s, fieldName, defaultValue)
+if isfield(s, fieldName)
+    value = s.(fieldName);
+else
+    value = defaultValue;
+end
 end
