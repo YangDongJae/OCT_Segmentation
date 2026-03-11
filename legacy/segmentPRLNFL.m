@@ -12,6 +12,13 @@ if ~isfield(Info, 'segmentFigureOn'), Info.segmentFigureOn = false; end
 if ~isfield(Info, 'preISOSDebugOn'), Info.preISOSDebugOn = false; end
 if ~isfield(Info, 'preISOSDebugMaxFrames'), Info.preISOSDebugMaxFrames = 3; end
 
+% Local anchor + adaptive margin peak search (Method N)
+if ~isfield(Info, 'mN_localWindowSearch'), Info.mN_localWindowSearch = true; end
+if ~isfield(Info, 'mN_anchorKernel'),      Info.mN_anchorKernel      = 31;   end
+if ~isfield(Info, 'mN_marginSlopeGain'),   Info.mN_marginSlopeGain   = 1.5;  end
+if ~isfield(Info, 'mN_marginCurvGain'),    Info.mN_marginCurvGain    = 2.0;  end
+if ~isfield(Info, 'mN_maxWinHalf'),        Info.mN_maxWinHalf        = [];   end
+
 % Center-first high-confidence RANSAC expansion (Method M)
 if ~isfield(Info, 'mM_centerFirstFit'),     Info.mM_centerFirstFit     = true;      end
 if ~isfield(Info, 'mM_centerFracX'),        Info.mM_centerFracX        = 0.45;      end
@@ -88,6 +95,17 @@ flatSlabFilt = imgaussfilt3(flatSlab, anisSig);
 %     peak picking (polarity-specific) with sub-pixel parabolic refinement.
 winHalf = max(1, round(2*Info.sigmaZ));            % half-window in gradient index
 
+peakOpts = struct();
+peakOpts.localWindowSearch = Info.mN_localWindowSearch;
+peakOpts.anchorKernel = max(5, 2*floor(Info.mN_anchorKernel/2) + 1);
+peakOpts.marginSlopeGain = Info.mN_marginSlopeGain;
+peakOpts.marginCurvGain = Info.mN_marginCurvGain;
+if isempty(Info.mN_maxWinHalf)
+    peakOpts.maxWinHalf = max(winHalf + 8, round(4*Info.sigmaZ));
+else
+    peakOpts.maxWinHalf = max(winHalf, round(Info.mN_maxWinHalf));
+end
+
 ISOS_offset = zeros(W, H);                          % offsets in SLAB coordinates
 RPE_offset  = zeros(W, H);
 
@@ -95,10 +113,10 @@ for f = 1:H
     V = double(flatSlabFilt(:,:,f));                % slabLen x W
 
     % ISOS: *first* strong *positive* edge
-    ISOS_offset(:,f) = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf);
+    ISOS_offset(:,f) = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf, peakOpts);
 
     % RPE: *last* strong *negative* edge
-    RPE_offset(:,f) = detectClosestPeaksFromEdges(V, -1, Info.thrEdge, winHalf);
+    RPE_offset(:,f) = detectClosestPeaksFromEdges(V, -1, Info.thrEdge, winHalf, peakOpts);
 end
 
 %% 5b) Method L: ISOS_offset outlier clipping (median + MAD hybrid)
@@ -449,8 +467,8 @@ function Zfit = polyval2d(c, xGrid, yGrid, ord)
     Zfit = reshape(z, size(xGrid));
 end
 
-function offsets = detectClosestPeaksFromEdges(V, polarity, edgeThr, winHalf)
-% Vectorized version: nearest peak search without for loops
+function offsets = detectClosestPeaksFromEdges(V, polarity, edgeThr, winHalf, opts)
+% Local-anchor version: per-A-line anchor + adaptive margin search
 %
 % V: slabLen x W
 % polarity: +1 for ISOS (search +z), -1 for RPE (search -z)
@@ -464,59 +482,105 @@ function offsets = detectClosestPeaksFromEdges(V, polarity, edgeThr, winHalf)
 
 [slabLen, W] = size(V);
 
+if nargin < 5 || isempty(opts)
+    opts = struct();
+end
+if ~isfield(opts, 'localWindowSearch'), opts.localWindowSearch = true; end
+if ~isfield(opts, 'anchorKernel'),      opts.anchorKernel = 31; end
+if ~isfield(opts, 'marginSlopeGain'),   opts.marginSlopeGain = 1.5; end
+if ~isfield(opts, 'marginCurvGain'),    opts.marginCurvGain = 2.0; end
+if ~isfield(opts, 'maxWinHalf'),        opts.maxWinHalf = max(winHalf + 8, 2*winHalf); end
+
 if polarity < 0
     V = flipud(V);
 end
 
-% --- gradient & edge anchor prep (unchanged) ---
 G = diff(V,1,1);             % (slabLen-1) x W
 gAvg = mean(G,2);            % average gradient vs z
-
-% --- locate first edge (by average gradient sign/threshold) ---
-edgeIdx = find(gAvg > edgeThr, 1, 'first');
-if isempty(edgeIdx)
-    edgeIdx = 1;
+% --- global fallback anchor from average gradient ---
+edgeIdxGlobal = find(gAvg > edgeThr, 1, 'first');
+if isempty(edgeIdxGlobal)
+    edgeIdxGlobal = 1;
 end
 
-% --- find first peak below first edge
-d1Avg = diff(gAvg);                    % first derivative
+d1Avg = diff(gAvg);
 isPeak1D = [false; d1Avg(1:end-1) > 0 & d1Avg(2:end) < 0; false];
-
-cand = find(isPeak1D & ( (1:numel(gAvg))' > edgeIdx ), 1, 'first');
-
-if isempty(cand)
-    anchorZ = max(edgeIdx, 2);         % fallback
+globalCand = find(isPeak1D & ((1:numel(gAvg))' > edgeIdxGlobal), 1, 'first');
+if isempty(globalCand)
+    globalAnchorZ = max(edgeIdxGlobal, 2);
 else
-    anchorZ = cand;
+    globalAnchorZ = globalCand;
 end
 
-% --- search range is in 2..slabLen-2 so that ±1 neighbors exist ---
-z1 = max(2, anchorZ - winHalf);
-z2 = min(slabLen-2, anchorZ + winHalf);
-
-% --- find all local maxima in the chosen signal S over the segment ---
-seg = G(z1:z2, :);               % segment to inspect
-d1  = diff(seg,1,1);
-
-% pad ends for logical shift comparison
-d1u = [d1; zeros(1,W)];
-d1d = [zeros(1,W); d1];
-isPeak = (d1d > 0 & d1u < 0);    % s(k-1) < s(k) > s(k+1)
-
-rows = (z1:z2).';                % absolute z indices in 2..slabLen-2
-
-% first peak downward (+z)
-[rowIdx, colIdx] = find(isPeak);
-[~, firstIdx] = unique(colIdx,'stable');
-peakIdx = accumarray(colIdx(firstIdx), rows(rowIdx(firstIdx)), [W,1], @min, NaN);
-
-% --- fallback to argmax if no peak found in a column ---
-nanMask = isnan(peakIdx);
-if any(nanMask)
-    [~, kLocal] = max(seg(:,nanMask), [], 1);
-    peakIdx(nanMask) = (z1-1) + kLocal;
+anchorKernel = min(max(5, opts.anchorKernel), max(5, W - mod(W + 1, 2)));
+anchorKernel = min(anchorKernel, W);
+if mod(anchorKernel, 2) == 0
+    anchorKernel = max(5, anchorKernel - 1);
 end
-% keep inside 2..slabLen-1 so neighbors exist for subpixel fit
+
+if opts.localWindowSearch
+    Ganchor = conv2(G, ones(1, anchorKernel) / anchorKernel, 'same');
+else
+    Ganchor = repmat(gAvg, 1, W);
+end
+
+anchorZ = nan(W,1);
+for x = 1:W
+    gCol = Ganchor(:,x);
+    edgeIdx = find(gCol > edgeThr, 1, 'first');
+    if isempty(edgeIdx)
+        edgeIdx = edgeIdxGlobal;
+    end
+
+    dCol = diff(gCol);
+    peakMask = [false; dCol(1:end-1) > 0 & dCol(2:end) < 0; false];
+    cand = find(peakMask & ((1:numel(gCol))' > edgeIdx), 1, 'first');
+    if isempty(cand)
+        anchorZ(x) = globalAnchorZ;
+    else
+        anchorZ(x) = cand;
+    end
+end
+
+anchorZ = fillmissing(anchorZ, 'nearest');
+anchorSmooth = movmedian(anchorZ, anchorKernel, 'omitnan', 'Endpoints', 'shrink');
+
+anchorSlope = zeros(W,1);
+if W > 1
+    anchorSlope(2:end) = abs(diff(anchorSmooth));
+end
+anchorCurv = zeros(W,1);
+if W > 2
+    anchorCurv(2:W-1) = abs(anchorSmooth(3:end) - 2*anchorSmooth(2:end-1) + anchorSmooth(1:end-2));
+end
+
+adaptiveHalf = round(winHalf + opts.marginSlopeGain * anchorSlope + opts.marginCurvGain * anchorCurv);
+adaptiveHalf = min(max(adaptiveHalf, winHalf), opts.maxWinHalf);
+
+peakIdx = nan(W,1);
+for x = 1:W
+    z1 = max(2, round(anchorSmooth(x) - adaptiveHalf(x)));
+    z2 = min(slabLen-2, round(anchorSmooth(x) + adaptiveHalf(x)));
+    if z2 < z1
+        z1 = max(2, round(anchorSmooth(x) - winHalf));
+        z2 = min(slabLen-2, round(anchorSmooth(x) + winHalf));
+    end
+
+    segCol = G(z1:z2, x);
+    if numel(segCol) >= 3
+        d1 = diff(segCol);
+        isPeak = [false; d1(1:end-1) > 0 & d1(2:end) < 0; false];
+        firstPeak = find(isPeak, 1, 'first');
+    else
+        firstPeak = [];
+    end
+
+    if isempty(firstPeak)
+        [~, firstPeak] = max(segCol);
+    end
+    peakIdx(x) = (z1 - 1) + firstPeak;
+end
+
 peakIdx = min(max(peakIdx,2), slabLen-2);
 
 % --- parabolic subpixel refinement on S (intensity or gradient) ---

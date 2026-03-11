@@ -10,7 +10,7 @@ load(fullfile(root, 'cal\info.mat'),'Info');
 fileNames = {'d2.data','d4.data','d5.data'};
 
 % 실험명 설정 (모든 출력이 experiments/{experimentName}/ 하위에 저장됨)
-Info.experimentName = 'center_first_expand';
+Info.experimentName = 'center_first_local_window';
 
 % 데이터 파일이 있는 디렉토리 (새 구조)
 dataConfigDir = fullfile(root, 'data', 'raw', 'config');
@@ -77,6 +77,13 @@ Info.mM_seedTolScale      = 0.75;
 Info.mM_expandTolScale    = 1.00;
 Info.mM_seedMinPoints     = 80;
 Info.mM_seedMedfiltKernel = [9 9];
+
+% ====== Local window + adaptive margin (Method N) ======
+Info.mN_localWindowSearch = true;
+Info.mN_anchorKernel      = 31;
+Info.mN_marginSlopeGain   = 1.5;
+Info.mN_marginCurvGain    = 2.0;
+Info.mN_maxWinHalf        = 24;
 
 % Computational Adaptive Optics Settings
 Info.CAOenable = false;        % CAO 비활성화
