@@ -45,7 +45,7 @@ Info.radPerPixel = 2*pi*(Info.kcenter/Info.kbandwidth)*(Info.numUsedSamples/Info
 % Calibration-only Parameters
 Cal.spectralWindow = kaiser(Info.numUsedSamples,4);
 Cal.mirrorBW = 56;
-Cal.noiseBW = 250:300;
+Cal.noiseBW = 125:150;
 Cal.axialResFactor = 32;
 
 %% Read BG

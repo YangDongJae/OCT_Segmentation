@@ -9,8 +9,15 @@ root = 'D:\260122';
 load(fullfile(root, 'cal\info.mat'),'Info');
 fileNames = {'d2.data','d4.data','d5.data'};
 
+% 실행 모드 설정
+Info.clusterOnly = true;
+
 % 실험명 설정 (모든 출력이 experiments/{experimentName}/ 하위에 저장됨)
-Info.experimentName = 'center_first_local_window';
+if Info.clusterOnly
+    Info.experimentName = 'intensity_cluster_curved_rect_k4_intensity_only_ransac_poly33_top';
+else
+    Info.experimentName = 'baseline';
+end
 
 % 데이터 파일이 있는 디렉토리 (새 구조)
 dataConfigDir = fullfile(root, 'data', 'raw', 'config');
@@ -54,22 +61,30 @@ Info.dispCompParam = [1.44, -0.77];
 Info.autoDisp = false;
 
 % Segmentation Parameters
-Info.segmentFigureOn = false;   % batch 모드에서는 시각화 OFF
+Info.segmentFigureOn = true;    % 세그멘테이션 진행도 프레임별 시각화 ON
 Info.debugDumpOn = true;        % Raw signal/stage dump 활성화
 Info.debugDumpMaxFrames = 3;    % start/mid/end 대표 프레임 저장
 Info.preISOSDebugOn = true;     % preISOS 실패 원인 추적용 디버그 저장
-Info.preISOSDebugMaxFrames = 50; % 대표 프레임 수
+Info.preISOSDebugMaxFrames = 100; % 대표 프레임 수
+Info.preISOSSignalDumpOn = true;      % RNFL posterior -> preISOS target profile dump 저장
+Info.preISOSSignalDumpMaxFrames = 100;  % signal dump 대표 프레임 수
+Info.preISOSSignalDumpPadPx = 24;     % detected ISOS 아래로 추가 저장할 depth margin (px)
+Info.thrILM = 0.1;
+Info.thrNFL = 10;
+Info.thrISOS = 10;
+Info.preISOSSearchOffsetSigmaMult = 4;
+Info.preISOSNormDivisor = 60;
 Info.segmentSigma = [20e-3 20e-3 10e-3]; % [sx sy sz] in mm
 Info.GCLprct = [80 100];
 Info.segmentOnly = true;       % true: 세그멘테이션만 수행 후 종료
 
 % ====== ISOS_offset outlier clipping (Method L) ======
-Info.mL_isosOffsetClip = true;    % enable hybrid MAD+medfilt2 clipping
+Info.mL_isosOffsetClip = false;   % baseline 복귀: clipping 비활성화
 Info.mL_clipMADmult    = 3;       % outlier threshold = median ± 3*MAD
 Info.mL_medfiltKernel  = [5 5];   % medfilt2 kernel for replacement values
 
 % ====== Center-first high-confidence fit expansion (Method M) ======
-Info.mM_centerFirstFit    = true;
+Info.mM_centerFirstFit    = false;
 Info.mM_centerFracX       = 0.45;
 Info.mM_centerFracY       = 0.55;
 Info.mM_seedMADmult       = 2.5;
@@ -79,11 +94,42 @@ Info.mM_seedMinPoints     = 80;
 Info.mM_seedMedfiltKernel = [9 9];
 
 % ====== Local window + adaptive margin (Method N) ======
-Info.mN_localWindowSearch = true;
+Info.mN_localWindowSearch = false;
 Info.mN_anchorKernel      = 31;
 Info.mN_marginSlopeGain   = 1.5;
 Info.mN_marginCurvGain    = 2.0;
 Info.mN_maxWinHalf        = 24;
+
+% ====== preISOS filtering pipeline (Method P) ======
+Info.preISOSFilterOn           = false;
+Info.preISOSFilterProfileSpan  = 41;   % depth equalization profile smoothing span
+Info.preISOSFilterGainCap      = 2.5;  % depth equalization gain cap
+Info.preISOSFilterLocalSpan    = 17;   % local normalization span along z
+Info.preISOSFilterEdgeSigma    = 1.2;  % Gaussian smoothing sigma before derivative
+Info.preISOSFilterEdgeMADmult  = 2.5;  % adaptive threshold multiplier on filtered edge metric
+Info.preISOSFilterMinEdgeThr   = 0.75; % minimum threshold after filtering
+
+% ====== robust preISOS candidate path optimization (Method Q) ======
+Info.preISOSRobustOn               = false;
+Info.preISOSRobustTopK             = 4;    % per-A-line candidate count
+Info.preISOSRobustPriorKernel      = 31;   % prior smoothing kernel along x
+Info.preISOSRobustMaxStepPx        = 4;    % maximum inter-column step in DP
+Info.preISOSRobustTransitionWeight = 0.35; % smoothness penalty weight
+Info.preISOSRobustPriorWeight      = 0.20; % deviation penalty from smoothed prior
+Info.preISOSRobustDepthBias        = 0.05; % slight penalty for deeper candidates
+
+% ====== preRPE morphology + anatomical band refinement (Method S) ======
+Info.mS_preRPEMorphOn = false;
+Info.mS_gapMinUm = 20;
+Info.mS_gapExpectedUm = 45;
+Info.mS_gapMaxUm = 80;
+Info.mS_rpeTolUm = 12;
+Info.mS_rpeRefineWinPx = [];
+Info.mS_isosRefineWinPx = [];
+Info.mS_preRPEThrScale = 0.85;
+Info.mS_preRPEMorphCloseKernel = [3 9 5];
+Info.mS_preRPEMorphOpenKernel = [1 5 3];
+Info.mS_preRPEMinComponent = 200;
 
 % Computational Adaptive Optics Settings
 Info.CAOenable = false;        % CAO 비활성화
@@ -106,6 +152,17 @@ Info.saveFlattened = false;    % 평탄화 이미지 저장 안함
 Info.saveRPELin = false;       % RPE 선형화 저장 안함
 Info.RPErange = [-40 9];
 Info.savePhase = false;        % 위상 저장 안함  
+
+if Info.clusterOnly
+    scriptDir = fileparts(mfilename('fullpath'));
+    if ~contains(path, scriptDir)
+        addpath(scriptDir);
+    end
+
+    fprintf('Cluster-only mode enabled. Segmentation pipeline is skipped.\n');
+    visualize_intensity_cluster_d2_subvol1();
+    return;
+end
 
 %% Process Loop
 % Figure Positions

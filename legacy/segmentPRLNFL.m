@@ -7,6 +7,9 @@ function [ILM, NFL, ISOS, RPE] = segmentPRLNFL(intImg, Info)
 
 %% 0) Defaults
 if ~isfield(Info, 'thrEdge'),        Info.thrEdge          = 5; end   % + edge on avg grad
+if ~isfield(Info, 'thrILM'),         Info.thrILM           = []; end
+if ~isfield(Info, 'thrNFL'),         Info.thrNFL           = []; end
+if ~isfield(Info, 'thrISOS'),        Info.thrISOS          = []; end
 if ~isfield(Info, 'dBRange'),        Info.dBRange          = 40; end
 if ~isfield(Info, 'segmentFigureOn'), Info.segmentFigureOn = false; end
 if ~isfield(Info, 'preISOSDebugOn'), Info.preISOSDebugOn = false; end
@@ -34,9 +37,22 @@ if ~isfield(Info, 'mL_isosOffsetClip'),    Info.mL_isosOffsetClip    = false; en
 if ~isfield(Info, 'mL_clipMADmult'),       Info.mL_clipMADmult       = 3;     end  % MAD multiplier for outlier threshold
 if ~isfield(Info, 'mL_medfiltKernel'),     Info.mL_medfiltKernel     = [5 5]; end  % medfilt2 kernel for replacement values
 
+% preRPE morphology + anatomical band refinement (Method S)
+if ~isfield(Info, 'mS_preRPEMorphOn'),          Info.mS_preRPEMorphOn = false; end
+if ~isfield(Info, 'mS_gapMinUm'),               Info.mS_gapMinUm = 20; end
+if ~isfield(Info, 'mS_gapExpectedUm'),          Info.mS_gapExpectedUm = 45; end
+if ~isfield(Info, 'mS_gapMaxUm'),               Info.mS_gapMaxUm = 80; end
+if ~isfield(Info, 'mS_rpeTolUm'),               Info.mS_rpeTolUm = 12; end
+if ~isfield(Info, 'mS_rpeRefineWinPx'),         Info.mS_rpeRefineWinPx = []; end
+if ~isfield(Info, 'mS_isosRefineWinPx'),        Info.mS_isosRefineWinPx = []; end
+if ~isfield(Info, 'mS_preRPEThrScale'),         Info.mS_preRPEThrScale = 0.85; end
+if ~isfield(Info, 'mS_preRPEMorphCloseKernel'), Info.mS_preRPEMorphCloseKernel = [3 9 5]; end
+if ~isfield(Info, 'mS_preRPEMorphOpenKernel'),  Info.mS_preRPEMorphOpenKernel = [1 5 3]; end
+if ~isfield(Info, 'mS_preRPEMinComponent'),     Info.mS_preRPEMinComponent = 200; end
+
 %% 1) Initial layers
 debugOpts = buildPreISOSDebugOpts(Info);
-[ILM, NFL, ISOS_pre, fastDebugInfo] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY], [], [], [], debugOpts);
+[ILM, NFL, ISOS_pre, fastDebugInfo] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY], Info.thrILM, Info.thrNFL, Info.thrISOS, debugOpts);
 [L, W, H] = size(intImg);
 
 %%
@@ -90,6 +106,11 @@ flatSlab = Xshift(1 : slabLen, :, :);
 anisSig = [Info.sigmaZ, 4*Info.sigmaX, 4*Info.sigmaY];
 flatSlabFilt = imgaussfilt3(flatSlab, anisSig);
 
+preRPEMorphOffset = [];
+if Info.mS_preRPEMorphOn
+    preRPEMorphOffset = detectPreRPEMorphologyInSlab(flatSlabFilt, z0, Info);
+end
+
 %% 5) Re-segment ISOS and segment RPE in the filtered, flattened slab
 %     Both use the same helper: select window near an average edge, then per-column
 %     peak picking (polarity-specific) with sub-pixel parabolic refinement.
@@ -108,15 +129,45 @@ end
 
 ISOS_offset = zeros(W, H);                          % offsets in SLAB coordinates
 RPE_offset  = zeros(W, H);
+isosAnchorDebug = cell(1, H);
 
 for f = 1:H
     V = double(flatSlabFilt(:,:,f));                % slabLen x W
 
     % ISOS: *first* strong *positive* edge
-    ISOS_offset(:,f) = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf, peakOpts);
+    [ISOS_offset(:,f), isosAnchorDebug{f}] = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf, peakOpts);
 
     % RPE: *last* strong *negative* edge
     RPE_offset(:,f) = detectClosestPeaksFromEdges(V, -1, Info.thrEdge, winHalf, peakOpts);
+
+    if Info.mS_preRPEMorphOn && ~isempty(preRPEMorphOffset)
+        gapMinPx = max(2, round(1e-3 * Info.mS_gapMinUm / Info.depthPerPixel));
+        gapExpectedPx = max(gapMinPx + 1, round(1e-3 * Info.mS_gapExpectedUm / Info.depthPerPixel));
+        gapMaxPx = max(gapExpectedPx + 1, round(1e-3 * Info.mS_gapMaxUm / Info.depthPerPixel));
+        rpeTolPx = max(3, round(1e-3 * Info.mS_rpeTolUm / Info.depthPerPixel));
+
+        if isempty(Info.mS_rpeRefineWinPx)
+            rpeWinPx = max(rpeTolPx, winHalf + 4);
+        else
+            rpeWinPx = max(2, round(Info.mS_rpeRefineWinPx));
+        end
+
+        if isempty(Info.mS_isosRefineWinPx)
+            isosWinPx = max(4, winHalf + 2);
+        else
+            isosWinPx = max(2, round(Info.mS_isosRefineWinPx));
+        end
+
+        rpeExpected = preRPEMorphOffset(:,f);
+        rpeLower = rpeExpected - rpeTolPx;
+        rpeUpper = rpeExpected + rpeTolPx;
+        RPE_offset(:,f) = detectPeakNearExpected(V, -1, Info.thrEdge, rpeExpected, rpeWinPx, rpeLower, rpeUpper);
+
+        isosExpected = RPE_offset(:,f) - gapExpectedPx;
+        isosLower = RPE_offset(:,f) - gapMaxPx;
+        isosUpper = RPE_offset(:,f) - gapMinPx;
+        ISOS_offset(:,f) = detectPeakNearExpected(V, +1, Info.thrEdge, isosExpected, isosWinPx, isosLower, isosUpper);
+    end
 end
 
 %% 5b) Method L: ISOS_offset outlier clipping (median + MAD hybrid)
@@ -163,7 +214,7 @@ if Info.segmentFigureOn
 end
 
 if Info.preISOSDebugOn
-    savePreISOSDiagnostics(intImg, ILM, NFL, ISOS_pre, ISOS_fit, ISOS, RPE, fastDebugInfo, ransacDebug, Info);
+    savePreISOSDiagnostics(intImg, ILM, NFL, ISOS_pre, ISOS_fit, ISOS, RPE, flatSlabFilt, isosAnchorDebug, dzLow, fastDebugInfo, ransacDebug, Info);
 end
 end
 
@@ -179,9 +230,29 @@ debugOpts.maxFrames = Info.preISOSDebugMaxFrames;
 debugOpts.noiseFloor = getStructField(Info, 'noiseFloor', 0);
 debugOpts.dBRange = getStructField(Info, 'dBRange', 40);
 debugOpts.prefix = getStructField(Info, 'segDebugPrefix', '');
+debugOpts.segDebugDir = getStructField(Info, 'segDebugDir', '');
 debugOpts.datasetId = getStructField(Info, 'datasetId', -1);
 debugOpts.vol = getStructField(Info, 'currentVol', -1);
 debugOpts.subvol = getStructField(Info, 'currentSubvol', -1);
+debugOpts.signalDumpOn = getStructField(Info, 'preISOSSignalDumpOn', false);
+debugOpts.signalDumpMaxFrames = getStructField(Info, 'preISOSSignalDumpMaxFrames', min(debugOpts.maxFrames, 6));
+debugOpts.signalDumpPadPx = round(getStructField(Info, 'preISOSSignalDumpPadPx', max(8, 6*Info.sigmaZ)));
+debugOpts.searchOffsetSigmaMult = getStructField(Info, 'preISOSSearchOffsetSigmaMult', 4);
+debugOpts.normDivisor = getStructField(Info, 'preISOSNormDivisor', 60);
+debugOpts.filterOn = getStructField(Info, 'preISOSFilterOn', false);
+debugOpts.filterProfileSpan = round(getStructField(Info, 'preISOSFilterProfileSpan', 41));
+debugOpts.filterGainCap = getStructField(Info, 'preISOSFilterGainCap', 2.5);
+debugOpts.filterLocalSpan = round(getStructField(Info, 'preISOSFilterLocalSpan', 17));
+debugOpts.filterEdgeSigma = getStructField(Info, 'preISOSFilterEdgeSigma', 1.2);
+debugOpts.filterEdgeMADmult = getStructField(Info, 'preISOSFilterEdgeMADmult', 2.5);
+debugOpts.filterMinEdgeThr = getStructField(Info, 'preISOSFilterMinEdgeThr', 0.75);
+debugOpts.robustOn = getStructField(Info, 'preISOSRobustOn', false);
+debugOpts.robustTopK = round(getStructField(Info, 'preISOSRobustTopK', 4));
+debugOpts.robustPriorKernel = round(getStructField(Info, 'preISOSRobustPriorKernel', 31));
+debugOpts.robustMaxStepPx = round(getStructField(Info, 'preISOSRobustMaxStepPx', 4));
+debugOpts.robustTransitionWeight = getStructField(Info, 'preISOSRobustTransitionWeight', 0.35);
+debugOpts.robustPriorWeight = getStructField(Info, 'preISOSRobustPriorWeight', 0.20);
+debugOpts.robustDepthBias = getStructField(Info, 'preISOSRobustDepthBias', 0.05);
 end
 
 % ------------------------- helpers -----------------------------
@@ -467,7 +538,7 @@ function Zfit = polyval2d(c, xGrid, yGrid, ord)
     Zfit = reshape(z, size(xGrid));
 end
 
-function offsets = detectClosestPeaksFromEdges(V, polarity, edgeThr, winHalf, opts)
+function [offsets, debugInfo] = detectClosestPeaksFromEdges(V, polarity, edgeThr, winHalf, opts)
 % Local-anchor version: per-A-line anchor + adaptive margin search
 %
 % V: slabLen x W
@@ -608,9 +679,146 @@ if polarity > 0
 else
     offsets = slabLen - kSub + 0.5;
 end
+
+sampleCols = unique(max(1, min(W, round([1, 0.2*W, 0.5*W, 0.8*W, W]))));
+[~, maxDiffIdx] = max(abs(anchorSmooth - globalAnchorZ));
+sampleCols = unique([sampleCols(:); maxDiffIdx]);
+
+debugInfo = struct();
+debugInfo.gAvg = gAvg;
+debugInfo.globalAnchorZ = globalAnchorZ;
+debugInfo.edgeIdxGlobal = edgeIdxGlobal;
+debugInfo.anchorKernel = anchorKernel;
+debugInfo.anchorZ = anchorZ;
+debugInfo.anchorSmooth = anchorSmooth;
+debugInfo.anchorSlope = anchorSlope;
+debugInfo.anchorCurv = anchorCurv;
+debugInfo.adaptiveHalf = adaptiveHalf;
+debugInfo.lowerBound = max(2, round(anchorSmooth - adaptiveHalf));
+debugInfo.upperBound = min(slabLen-2, round(anchorSmooth + adaptiveHalf));
+debugInfo.peakIdx = peakIdx;
+debugInfo.kSub = kSub;
+debugInfo.offsets = offsets;
+debugInfo.sampleCols = sampleCols(:);
+debugInfo.localProfiles = Ganchor(:, sampleCols);
+debugInfo.rawProfiles = G(:, sampleCols);
+debugInfo.localWindowSearch = opts.localWindowSearch;
+debugInfo.marginSlopeGain = opts.marginSlopeGain;
+debugInfo.marginCurvGain = opts.marginCurvGain;
+debugInfo.maxWinHalf = opts.maxWinHalf;
+debugInfo.slabLen = slabLen;
+debugInfo.polarity = polarity;
 end
 
-function savePreISOSDiagnostics(intImg, ILM, NFL, ISOS_pre, ISOS_fit, ISOS, RPE, fastDebugInfo, ransacDebug, Info)
+function offsets = detectPeakNearExpected(V, polarity, edgeThr, expectedIdx, winHalf, lowerBound, upperBound)
+[slabLen, W] = size(V);
+expectedIdx = expectedIdx(:);
+lowerBound = lowerBound(:);
+upperBound = upperBound(:);
+
+if polarity > 0
+    G = diff(V,1,1);
+else
+    G = -diff(V,1,1);
+end
+
+peakIdx = nan(W,1);
+for x = 1:W
+    zc = round(expectedIdx(x));
+    z1 = max(2, round(max(lowerBound(x), zc - winHalf)));
+    z2 = min(slabLen-2, round(min(upperBound(x), zc + winHalf)));
+    if ~isfinite(z1) || ~isfinite(z2) || z2 < z1
+        z1 = max(2, zc - winHalf);
+        z2 = min(slabLen-2, zc + winHalf);
+    end
+    if z2 < z1
+        z1 = max(2, min(slabLen-2, zc));
+        z2 = z1;
+    end
+
+    segCol = G(z1:z2, x);
+    candidateMask = segCol > edgeThr;
+    if any(candidateMask)
+        segUse = segCol;
+        segUse(~candidateMask) = -inf;
+        [~, loc] = max(segUse);
+    else
+        [~, loc] = max(segCol);
+    end
+    peakIdx(x) = z1 - 1 + loc;
+end
+
+peakIdx = min(max(peakIdx,2), slabLen-2);
+k0 = peakIdx(:);
+km = k0 - 1;
+kp = k0 + 1;
+
+lin_m = sub2ind([slabLen-1, W], km, (1:W)');
+lin_0 = sub2ind([slabLen-1, W], k0, (1:W)');
+lin_p = sub2ind([slabLen-1, W], kp, (1:W)');
+
+y_m = G(lin_m);
+y_0 = G(lin_0);
+y_p = G(lin_p);
+
+denom = y_m - 2*y_0 + y_p;
+denom(denom == 0) = eps;
+delta = 0.5 * (y_m - y_p) ./ denom;
+delta = max(min(delta,1),-1);
+
+offsets = k0 + delta + 0.5;
+end
+
+function preRPEOffset = detectPreRPEMorphologyInSlab(flatSlabFilt, z0, Info)
+[slabLen, W, H] = size(flatSlabFilt);
+gapMinPx = max(2, round(1e-3 * Info.mS_gapMinUm / Info.depthPerPixel));
+gapExpectedPx = max(gapMinPx + 1, round(1e-3 * Info.mS_gapExpectedUm / Info.depthPerPixel));
+gapMaxPx = max(gapExpectedPx + 1, round(1e-3 * Info.mS_gapMaxUm / Info.depthPerPixel));
+
+gNeg = max(-diff(double(flatSlabFilt),1,1), 0);
+zIdx = reshape(1:(slabLen-1), [], 1, 1);
+bandMask = zIdx >= (z0 + gapMinPx - 1) & zIdx <= (z0 + gapMaxPx);
+
+vals = gNeg(bandMask);
+vals = vals(isfinite(vals));
+if isempty(vals)
+    preRPEOffset = repmat(z0 + gapExpectedPx, W, H);
+    return;
+end
+
+thrBase = median(vals, 'omitnan') + 1.4826 * median(abs(vals - median(vals, 'omitnan')), 'omitnan');
+thrRPE = max(Info.thrEdge * Info.mS_preRPEThrScale, thrBase);
+
+mask = gNeg > thrRPE & bandMask;
+closeKernel = true(max(1, round(Info.mS_preRPEMorphCloseKernel)));
+openKernel = true(max(1, round(Info.mS_preRPEMorphOpenKernel)));
+mask = imclose(mask, closeKernel);
+mask = imopen(mask, openKernel);
+mask = bwareaopen(mask, max(1, round(Info.mS_preRPEMinComponent)), 26);
+
+preRPEOffset = nan(W, H);
+for f = 1:H
+    for x = 1:W
+        colMask = mask(:,x,f);
+        colScore = gNeg(:,x,f);
+        if any(colMask)
+            scoreUse = colScore;
+            scoreUse(~colMask) = -inf;
+            [~, idx] = max(scoreUse);
+        else
+            z1 = max(2, z0 + gapMinPx - 1);
+            z2 = min(slabLen-1, z0 + gapMaxPx);
+            [~, loc] = max(colScore(z1:z2));
+            idx = z1 - 1 + loc;
+        end
+        preRPEOffset(x,f) = idx + 0.5;
+    end
+end
+
+preRPEOffset = medfilt2(preRPEOffset, [5 5], 'symmetric');
+end
+
+function savePreISOSDiagnostics(intImg, ILM, NFL, ISOS_pre, ISOS_fit, ISOS, RPE, flatSlabFilt, isosAnchorDebug, dzLow, fastDebugInfo, ransacDebug, Info)
 prefix = getStructField(Info, 'segDebugPrefix', '');
 if isempty(prefix)
     return;
@@ -693,6 +901,150 @@ savePreISOSMapFigure(prefix, ISOS_pre, ISOS_fit, preFitResidual, curvX, frameRes
 for i = 1:numel(frameIndices)
     savePreISOSFrameFigure(prefix, intImg, ILM, NFL, ISOS_pre, ISOS_fit, ISOS, RPE, signChangeX, preFitResidual, ransacDebug, frameIndices(i), Info);
 end
+
+saveAnchorZDiagnostics(prefix, intImg, flatSlabFilt, ISOS_fit, ISOS, isosAnchorDebug, frameIndices, dzLow, Info);
+end
+
+function saveAnchorZDiagnostics(prefix, intImg, flatSlabFilt, ISOS_fit, ISOS, isosAnchorDebug, frameIndices, dzLow, Info)
+segDebugDir = getStructField(Info, 'segDebugDir', '');
+if isempty(segDebugDir)
+    return;
+end
+
+anchorDir = fullfile(segDebugDir, 'anchorZ');
+if ~exist(anchorDir, 'dir')
+    mkdir(anchorDir);
+end
+
+[~, prefixName] = fileparts(prefix);
+anchorPrefix = fullfile(anchorDir, prefixName);
+summaryFile = sprintf('%s_anchorZ_summary.txt', anchorPrefix);
+fid = fopen(summaryFile, 'w');
+if fid ~= -1
+    fprintf(fid, 'anchorZ diagnostic summary\n');
+    fprintf(fid, 'dataset=%d vol=%d subvol=%d\n', getStructField(Info,'datasetId',-1), getStructField(Info,'currentVol',-1), getStructField(Info,'currentSubvol',-1));
+    fprintf(fid, 'frames=%s\n\n', mat2str(frameIndices));
+end
+
+for i = 1:numel(frameIndices)
+    f = frameIndices(i);
+    if f < 1 || f > numel(isosAnchorDebug) || isempty(isosAnchorDebug{f})
+        continue;
+    end
+    stats = saveAnchorZFrameFigures(anchorPrefix, intImg(:,:,f), flatSlabFilt(:,:,f), ISOS_fit(:,f), ISOS(:,f), isosAnchorDebug{f}, dzLow, f, size(intImg,3), Info);
+    if fid ~= -1
+        fprintf(fid, 'frame %4d | globalZ=%.2f | med|local-global|=%.2f px | med|peak-global|=%.2f px | med|peak-local|=%.2f px | max|local-global|=%.2f px\n', ...
+            f, stats.globalAnchorZ, stats.medianLocalShift, stats.medianPeakVsGlobal, stats.medianPeakVsLocal, stats.maxLocalShift);
+    end
+end
+
+if fid ~= -1
+    fclose(fid);
+end
+end
+
+function stats = saveAnchorZFrameFigures(anchorPrefix, intImgFrame, flatSlabFrame, ISOSfitFrame, ISOSframe, anchorDebug, dzLow, f, H, Info)
+W = size(intImgFrame, 2);
+x = 1:W;
+
+globalLine = ISOSfitFrame + dzLow + anchorDebug.globalAnchorZ + 0.5;
+localLine = ISOSfitFrame + dzLow + anchorDebug.anchorSmooth(:) + 0.5;
+localRawLine = ISOSfitFrame + dzLow + anchorDebug.anchorZ(:) + 0.5;
+lowerLine = ISOSfitFrame + dzLow + anchorDebug.lowerBound(:) + 0.5;
+upperLine = ISOSfitFrame + dzLow + anchorDebug.upperBound(:) + 0.5;
+peakLine = ISOSfitFrame + dzLow + anchorDebug.kSub(:) + 0.5;
+
+stats = struct();
+stats.globalAnchorZ = anchorDebug.globalAnchorZ;
+stats.medianLocalShift = median(abs(anchorDebug.anchorSmooth(:) - anchorDebug.globalAnchorZ), 'omitnan');
+stats.maxLocalShift = max(abs(anchorDebug.anchorSmooth(:) - anchorDebug.globalAnchorZ));
+stats.medianPeakVsGlobal = median(abs(anchorDebug.kSub(:) - anchorDebug.globalAnchorZ), 'omitnan');
+stats.medianPeakVsLocal = median(abs(anchorDebug.kSub(:) - anchorDebug.anchorSmooth(:)), 'omitnan');
+
+fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 520]);
+imagesc(20*log10(intImgFrame + eps), [getStructField(Info,'noiseFloor',0), getStructField(Info,'noiseFloor',0) + getStructField(Info,'dBRange',40)]);
+colormap(gca, 'gray'); hold on;
+plot(x, globalLine, '--', 'Color', [1.0 0.45 0.0], 'LineWidth', 1.8, 'DisplayName', 'global/common anchorZ');
+title(sprintf('Global common anchorZ overlay | frame %d/%d', f, H));
+xlabel('A-scan'); ylabel('Depth (px)');
+legend('Location', 'northeastoutside');
+axis tight; hold off;
+exportgraphics(fig, sprintf('%s_anchorZ_global_frame%04d.png', anchorPrefix, f), 'Resolution', 180);
+close(fig);
+
+fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 520]);
+imagesc(20*log10(intImgFrame + eps), [getStructField(Info,'noiseFloor',0), getStructField(Info,'noiseFloor',0) + getStructField(Info,'dBRange',40)]);
+colormap(gca, 'gray'); hold on;
+plot(x, localRawLine, '-', 'Color', [0.95 0.55 0.95], 'LineWidth', 0.9, 'DisplayName', 'local raw anchorZ');
+plot(x, localLine, '-', 'Color', [0.85 0.0 0.85], 'LineWidth', 1.8, 'DisplayName', 'local smoothed anchorZ');
+plot(x, lowerLine, '--', 'Color', [0.1 0.7 0.2], 'LineWidth', 1.0, 'DisplayName', 'local search lower');
+plot(x, upperLine, '--', 'Color', [0.1 0.4 0.9], 'LineWidth', 1.0, 'DisplayName', 'local search upper');
+title(sprintf('Local anchor/profile overlay | frame %d/%d', f, H));
+xlabel('A-scan'); ylabel('Depth (px)');
+legend('Location', 'northeastoutside');
+axis tight; hold off;
+exportgraphics(fig, sprintf('%s_anchorZ_local_frame%04d.png', anchorPrefix, f), 'Resolution', 180);
+close(fig);
+
+fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 520]);
+imagesc(20*log10(intImgFrame + eps), [getStructField(Info,'noiseFloor',0), getStructField(Info,'noiseFloor',0) + getStructField(Info,'dBRange',40)]);
+colormap(gca, 'gray'); hold on;
+plot(x, globalLine, '--', 'Color', [1.0 0.45 0.0], 'LineWidth', 1.6, 'DisplayName', 'global/common anchorZ');
+plot(x, localLine, '-', 'Color', [0.85 0.0 0.85], 'LineWidth', 1.8, 'DisplayName', 'local anchorZ');
+plot(x, peakLine, '-', 'Color', [0.1 0.95 0.95], 'LineWidth', 1.4, 'DisplayName', 'detected peak from local window');
+plot(x, ISOSframe, '-', 'Color', [1.0 1.0 0.0], 'LineWidth', 1.8, 'DisplayName', 'final ISOS boundary');
+plot(x, ISOSfitFrame, '-', 'Color', [0.2 0.55 1.0], 'LineWidth', 1.0, 'DisplayName', 'RANSAC ISOS fit');
+title(sprintf('Boundary impact overlay | frame %d/%d', f, H));
+xlabel('A-scan'); ylabel('Depth (px)');
+legend('Location', 'northeastoutside');
+axis tight; hold off;
+exportgraphics(fig, sprintf('%s_anchorZ_boundary_frame%04d.png', anchorPrefix, f), 'Resolution', 180);
+close(fig);
+
+fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 900]);
+sampleCols = anchorDebug.sampleCols(:).';
+colors = lines(numel(sampleCols));
+
+subplot(2,2,1);
+imagesc(20*log10(double(flatSlabFrame) + eps));
+colormap(gca, 'gray'); hold on;
+plot(x, anchorDebug.globalAnchorZ * ones(size(x)), '--', 'Color', [1.0 0.45 0.0], 'LineWidth', 1.6, 'DisplayName', 'global/common anchorZ');
+plot(x, anchorDebug.anchorSmooth, '-', 'Color', [0.85 0.0 0.85], 'LineWidth', 1.8, 'DisplayName', 'local anchorZ');
+plot(x, anchorDebug.lowerBound, '--', 'Color', [0.1 0.7 0.2], 'LineWidth', 1.0, 'DisplayName', 'lower bound');
+plot(x, anchorDebug.upperBound, '--', 'Color', [0.1 0.4 0.9], 'LineWidth', 1.0, 'DisplayName', 'upper bound');
+plot(x, anchorDebug.kSub, '-', 'Color', [0.1 0.95 0.95], 'LineWidth', 1.3, 'DisplayName', 'detected peak');
+title('Flattened slab anchor decision'); xlabel('A-scan'); ylabel('Slab z');
+legend('Location', 'northeastoutside'); axis tight; hold off;
+
+subplot(2,2,2);
+zAxis = 1:numel(anchorDebug.gAvg);
+plot(anchorDebug.gAvg, zAxis, 'k-', 'LineWidth', 1.8, 'DisplayName', 'frame-average gradient'); hold on;
+for i = 1:numel(sampleCols)
+    plot(anchorDebug.localProfiles(:,i), zAxis, '-', 'Color', colors(i,:), 'LineWidth', 1.2, 'DisplayName', sprintf('local profile x=%d', sampleCols(i)));
+end
+xline(getStructField(Info, 'thrEdge', 5), 'k--', 'thrEdge', 'LabelHorizontalAlignment', 'left');
+title('Global vs local-area gradient profiles'); xlabel('Gradient'); ylabel('Slab z');
+set(gca, 'YDir', 'reverse'); grid on; hold off;
+
+subplot(2,2,3);
+plot(x, anchorDebug.globalAnchorZ * ones(size(x)), '--', 'Color', [1.0 0.45 0.0], 'LineWidth', 1.6, 'DisplayName', 'global/common anchorZ'); hold on;
+plot(x, anchorDebug.anchorZ, '-', 'Color', [0.95 0.55 0.95], 'LineWidth', 0.9, 'DisplayName', 'local raw anchorZ');
+plot(x, anchorDebug.anchorSmooth, '-', 'Color', [0.85 0.0 0.85], 'LineWidth', 1.8, 'DisplayName', 'local smoothed anchorZ');
+plot(x, anchorDebug.kSub, '-', 'Color', [0.1 0.95 0.95], 'LineWidth', 1.3, 'DisplayName', 'detected peak');
+title(sprintf('Anchor profile shift | med|local-global|=%.2f px', stats.medianLocalShift));
+xlabel('A-scan'); ylabel('Slab z'); grid on; legend('Location', 'best'); hold off;
+
+subplot(2,2,4);
+plot(x, anchorDebug.anchorSmooth - anchorDebug.globalAnchorZ, '-', 'Color', [0.75 0.1 0.75], 'LineWidth', 1.6, 'DisplayName', 'local - global'); hold on;
+plot(x, anchorDebug.kSub - anchorDebug.anchorSmooth, '-', 'Color', [0.1 0.8 0.8], 'LineWidth', 1.2, 'DisplayName', 'peak - local');
+yline(0, 'k--');
+title(sprintf('Boundary effect | med|peak-local|=%.2f px', stats.medianPeakVsLocal));
+xlabel('A-scan'); ylabel('Delta z (px)'); grid on; legend('Location', 'best'); hold off;
+
+sgtitle(sprintf('anchorZ diagnostic | dataset %d | vol %d | subvol %d | frame %d', ...
+    getStructField(Info,'datasetId',-1), getStructField(Info,'currentVol',-1), getStructField(Info,'currentSubvol',-1), f), 'FontWeight', 'bold');
+exportgraphics(fig, sprintf('%s_anchorZ_profiles_frame%04d.png', anchorPrefix, f), 'Resolution', 180);
+close(fig);
 end
 
 function savePreISOSMapFigure(prefix, ISOS_pre, ISOS_fit, preFitResidual, curvX, frameResidualMean, frameResidualNear, frameResidualFar, frameSignFrac, nearFarRatio)
