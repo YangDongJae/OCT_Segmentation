@@ -1,4 +1,4 @@
-function [ILM, NFL, ISOS, RPE] = segmentPRLNFL(intImg, Info)
+function [ILM, NFL, ISOS, RPE, ISOS_fit] = segmentPRLNFL(intImg, Info)
 % Inputs:
 %   intImg: L x W x H (z, x, frame)
 %   Info.sigmaZ/X/Y (for fastILMISOS smoothing)
@@ -14,6 +14,22 @@ if ~isfield(Info, 'dBRange'),        Info.dBRange          = 40; end
 if ~isfield(Info, 'segmentFigureOn'), Info.segmentFigureOn = false; end
 if ~isfield(Info, 'preISOSDebugOn'), Info.preISOSDebugOn = false; end
 if ~isfield(Info, 'preISOSDebugMaxFrames'), Info.preISOSDebugMaxFrames = 3; end
+if ~isfield(Info, 'preISOSClusterReplaceOn'), Info.preISOSClusterReplaceOn = false; end
+if ~isfield(Info, 'preISOSTwoLoafReplaceOn'), Info.preISOSTwoLoafReplaceOn = false; end
+if ~isfield(Info, 'preISOSClusterNumClusters'), Info.preISOSClusterNumClusters = 4; end
+if ~isfield(Info, 'preISOSClusterMinArea'), Info.preISOSClusterMinArea = 150; end
+if ~isfield(Info, 'preISOSClusterMorphClose'), Info.preISOSClusterMorphClose = [9 25]; end
+if ~isfield(Info, 'preISOSClusterMorphOpen'), Info.preISOSClusterMorphOpen = [5 9]; end
+if ~isfield(Info, 'preISOSClusterRansacMaxIter'), Info.preISOSClusterRansacMaxIter = 200; end
+if ~isfield(Info, 'preISOSClusterRansacResidualThrPx'), Info.preISOSClusterRansacResidualThrPx = 5; end
+if ~isfield(Info, 'preISOSClusterRansacMaxPoints'), Info.preISOSClusterRansacMaxPoints = 30000; end
+if ~isfield(Info, 'preISOSTwoLoafMinGapPx'), Info.preISOSTwoLoafMinGapPx = 3; end
+if ~isfield(Info, 'preISOSTwoLoafUseUpperForNFL'), Info.preISOSTwoLoafUseUpperForNFL = true; end
+if ~isfield(Info, 'preISOSRefineNearFitOn'), Info.preISOSRefineNearFitOn = false; end
+if ~isfield(Info, 'preISOSRefineNearFitUpperPx'), Info.preISOSRefineNearFitUpperPx = 2; end
+if ~isfield(Info, 'preISOSRefineNearFitLowerPx'), Info.preISOSRefineNearFitLowerPx = 4; end
+if ~isfield(Info, 'preISOSRefineNearFitWinPx'), Info.preISOSRefineNearFitWinPx = 4; end
+if ~isfield(Info, 'preISOSRefineMode'), Info.preISOSRefineMode = 'parabolic'; end
 
 % Local anchor + adaptive margin peak search (Method N)
 if ~isfield(Info, 'mN_localWindowSearch'), Info.mN_localWindowSearch = true; end
@@ -52,7 +68,7 @@ if ~isfield(Info, 'mS_preRPEMinComponent'),     Info.mS_preRPEMinComponent = 200
 
 %% 1) Initial layers
 debugOpts = buildPreISOSDebugOpts(Info);
-[ILM, NFL, ISOS_pre, fastDebugInfo] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY], Info.thrILM, Info.thrNFL, Info.thrISOS, debugOpts);
+[ILM, NFL_fast, ISOS_pre_fast, fastDebugInfo] = fastILMISOS(intImg, [Info.sigmaZ Info.sigmaX Info.sigmaY], Info.thrILM, Info.thrNFL, Info.thrISOS, debugOpts);
 [L, W, H] = size(intImg);
 
 %%
@@ -61,11 +77,8 @@ if ~isfield(Info,'scanSize') || numel(Info.scanSize)~=2
     error('Info.scanSize must be [scanX_mm scanY_mm].');
 end
 
-% RANSAC sampling density per mm
 samplesPerMM = 100;
-
-% Inlier tolerance of 25 um in RANSAC
-[ISOS_fit, ransacDebug] = fitISOS_RANSAC_subsample(ISOS_pre, Info.scanSize, samplesPerMM, ...
+[ISOS_fit_fast, ransacDebug] = fitISOS_RANSAC_subsample(ISOS_pre_fast, Info.scanSize, samplesPerMM, ...
     InlierTol = 25e-3/Info.depthPerPixel, ...
     UseCenterFirst = Info.mM_centerFirstFit, ...
     CenterFracX = Info.mM_centerFracX, ...
@@ -75,6 +88,52 @@ samplesPerMM = 100;
     ExpandTolScale = Info.mM_expandTolScale, ...
     SeedMinPoints = Info.mM_seedMinPoints, ...
     SeedMedfiltKernel = Info.mM_seedMedfiltKernel);
+
+NFL = NFL_fast;
+ISOS_pre = ISOS_pre_fast;
+ISOS_fit = ISOS_fit_fast;
+
+if Info.preISOSTwoLoafReplaceOn
+    [unusedUpperRawTop, upperFit, lowerRawTop, lowerFit, unusedTwoLoafClusterDebugInfo, twoLoafRansacDebug] = clusterTwoLoafRansac(intImg, Info);
+    fastDebugInfo.initialISOSFast = ISOS_pre_fast;
+    ransacDebug = twoLoafRansacDebug;
+    if ~isfield(ransacDebug, 'upperRawMatrix') || isempty(ransacDebug.upperRawMatrix)
+        ransacDebug.upperRawMatrix = unusedUpperRawTop;
+    end
+    if isstruct(unusedTwoLoafClusterDebugInfo) && isfield(unusedTwoLoafClusterDebugInfo, 'frameIndices')
+        ransacDebug.frameIndices = unusedTwoLoafClusterDebugInfo.frameIndices;
+    end
+
+    lowerValidMask = isfinite(lowerRawTop) & isfinite(lowerFit);
+    if nnz(lowerValidMask) > 0
+        ISOS_pre(lowerValidMask) = lowerRawTop(lowerValidMask);
+        ISOS_fit(lowerValidMask) = lowerFit(lowerValidMask);
+    end
+
+    if getStructField(Info, 'preISOSTwoLoafUseUpperForNFL', true)
+        upperValidMask = isfinite(upperFit);
+        if nnz(upperValidMask) > 0
+            NFL(upperValidMask) = upperFit(upperValidMask);
+        end
+
+        minGapPx = max(1, round(getStructField(Info, 'preISOSTwoLoafMinGapPx', 3)));
+        badNFLMask = ~isfinite(NFL) | (NFL >= ISOS_fit - minGapPx);
+        NFL(badNFLMask) = min(NFL_fast(badNFLMask), ISOS_fit(badNFLMask) - minGapPx);
+    else
+        NFL = NFL_fast;
+    end
+elseif Info.preISOSClusterReplaceOn
+    [ISOS_pre, ISOS_fit, clusterClusterDebugInfo, ransacDebug] = clusterPreISOSRansac(intImg, Info);
+    fastDebugInfo.frameIndices = getStructField(clusterClusterDebugInfo, 'frameIndices', []);
+    fastDebugInfo.initialISOSFast = ISOS_pre_fast;
+else
+    ISOS_pre = ISOS_pre_fast;
+    ISOS_fit = ISOS_fit_fast;
+end
+
+NFL = max(1, min(L, NFL));
+ISOS_pre = max(1, min(L, ISOS_pre));
+ISOS_fit = max(1, min(L, ISOS_fit));
 
 %% 2) Build flattened slab around ISOS: [-10 µm, +90 µm]
 dzLow_mm  = -0.01;       % -10 µm
@@ -134,8 +193,19 @@ isosAnchorDebug = cell(1, H);
 for f = 1:H
     V = double(flatSlabFilt(:,:,f));                % slabLen x W
 
-    % ISOS: *first* strong *positive* edge
-    [ISOS_offset(:,f), isosAnchorDebug{f}] = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf, peakOpts);
+    % ISOS: refine near fitted surface or use legacy first-strong-edge search
+    if Info.preISOSRefineNearFitOn
+        isosExpected = z0 * ones(W,1);
+        isosUpperPx = max(0, round(getStructField(Info, 'preISOSRefineNearFitUpperPx', 2)));
+        isosLowerPx = max(0, round(getStructField(Info, 'preISOSRefineNearFitLowerPx', 4)));
+        isosWinPx = max(1, round(getStructField(Info, 'preISOSRefineNearFitWinPx', 4)));
+        isosLowerBound = isosExpected - isosUpperPx;
+        isosUpperBound = isosExpected + isosLowerPx;
+        isosOpts = struct('refineMode', getStructField(Info, 'preISOSRefineMode', 'parabolic'), 'candidatePolicy', 'first');
+        [ISOS_offset(:,f), isosAnchorDebug{f}] = detectPeakNearExpected(V, +1, Info.thrEdge, isosExpected, isosWinPx, isosLowerBound, isosUpperBound, isosOpts);
+    else
+        [ISOS_offset(:,f), isosAnchorDebug{f}] = detectClosestPeaksFromEdges(V, +1, Info.thrEdge, winHalf, peakOpts);
+    end
 
     % RPE: *last* strong *negative* edge
     RPE_offset(:,f) = detectClosestPeaksFromEdges(V, -1, Info.thrEdge, winHalf, peakOpts);
@@ -203,6 +273,12 @@ if Info.segmentFigureOn
         imagesc(10*log10(intImg(:,:,f)+1), [0 Info.dBRange]); colormap gray; hold on;
         plot(ILM(:,f), 'r', 'LineWidth', 1.2);     % ILM in red
         plot(NFL(:,f), 'g', 'LineWidth', 1.2);     % NFL in green
+        if getStructField(Info, 'preISOSTwoLoafReplaceOn', false) && isfield(ransacDebug, 'upperRawMatrix')
+            plot(ransacDebug.upperRawMatrix(:,f), '--', 'Color', [0.55 1.0 0.55], 'LineWidth', 1.0); % upper-loaf raw upper boundary
+        end
+        if getStructField(Info, 'preISOSTwoLoafReplaceOn', false)
+            plot(ISOS_pre(:,f), '--', 'Color', [1.0 0.4 1.0], 'LineWidth', 1.0); % lower-loaf raw upper boundary
+        end
         plot(ISOS_fit(:,f),'b', 'LineWidth', 1.2); % fitted ISOS in blue
         plot(ISOS(:,f),'y', 'LineWidth', 1.2);     % refined ISOS in yellow
         plot(RPE(:,f), 'c', 'LineWidth', 1.2);     % RPE in cyan
@@ -222,6 +298,10 @@ function debugOpts = buildPreISOSDebugOpts(Info)
 debugOpts = struct('enabled', false);
 
 if ~Info.preISOSDebugOn
+    return;
+end
+
+if getStructField(Info, 'preISOSClusterReplaceOn', false) || getStructField(Info, 'preISOSTwoLoafReplaceOn', false)
     return;
 end
 
@@ -710,11 +790,17 @@ debugInfo.slabLen = slabLen;
 debugInfo.polarity = polarity;
 end
 
-function offsets = detectPeakNearExpected(V, polarity, edgeThr, expectedIdx, winHalf, lowerBound, upperBound)
+function [offsets, debugInfo] = detectPeakNearExpected(V, polarity, edgeThr, expectedIdx, winHalf, lowerBound, upperBound, opts)
 [slabLen, W] = size(V);
 expectedIdx = expectedIdx(:);
 lowerBound = lowerBound(:);
 upperBound = upperBound(:);
+
+if nargin < 8 || isempty(opts)
+    opts = struct();
+end
+if ~isfield(opts, 'refineMode'), opts.refineMode = 'parabolic'; end
+if ~isfield(opts, 'candidatePolicy'), opts.candidatePolicy = 'max'; end
 
 if polarity > 0
     G = diff(V,1,1);
@@ -723,6 +809,8 @@ else
 end
 
 peakIdx = nan(W,1);
+searchLower = nan(W,1);
+searchUpper = nan(W,1);
 for x = 1:W
     zc = round(expectedIdx(x));
     z1 = max(2, round(max(lowerBound(x), zc - winHalf)));
@@ -735,13 +823,19 @@ for x = 1:W
         z1 = max(2, min(slabLen-2, zc));
         z2 = z1;
     end
+    searchLower(x) = z1;
+    searchUpper(x) = z2;
 
     segCol = G(z1:z2, x);
     candidateMask = segCol > edgeThr;
     if any(candidateMask)
-        segUse = segCol;
-        segUse(~candidateMask) = -inf;
-        [~, loc] = max(segUse);
+        if strcmpi(opts.candidatePolicy, 'first')
+            loc = find(candidateMask, 1, 'first');
+        else
+            segUse = segCol;
+            segUse(~candidateMask) = -inf;
+            [~, loc] = max(segUse);
+        end
     else
         [~, loc] = max(segCol);
     end
@@ -749,24 +843,72 @@ for x = 1:W
 end
 
 peakIdx = min(max(peakIdx,2), slabLen-2);
-k0 = peakIdx(:);
-km = k0 - 1;
-kp = k0 + 1;
+kSub = refineIndexInGradient(G, peakIdx(:), edgeThr, opts.refineMode);
+offsets = kSub + 0.5;
 
-lin_m = sub2ind([slabLen-1, W], km, (1:W)');
-lin_0 = sub2ind([slabLen-1, W], k0, (1:W)');
-lin_p = sub2ind([slabLen-1, W], kp, (1:W)');
+debugInfo = struct();
+debugInfo.expectedIdx = expectedIdx;
+debugInfo.lowerBound = lowerBound;
+debugInfo.upperBound = upperBound;
+debugInfo.searchLower = searchLower;
+debugInfo.searchUpper = searchUpper;
+debugInfo.peakIdx = peakIdx;
+debugInfo.kSub = kSub;
+debugInfo.refineMode = opts.refineMode;
+debugInfo.candidatePolicy = opts.candidatePolicy;
+debugInfo.edgeThr = edgeThr;
+debugInfo.gAvg = mean(G, 2);
+debugInfo.globalAnchorZ = median(expectedIdx, 'omitnan');
+debugInfo.edgeIdxGlobal = round(debugInfo.globalAnchorZ);
+debugInfo.anchorKernel = 1;
+debugInfo.anchorZ = expectedIdx;
+debugInfo.anchorSmooth = expectedIdx;
+debugInfo.anchorSlope = zeros(W,1);
+debugInfo.anchorCurv = zeros(W,1);
+debugInfo.adaptiveHalf = max(searchUpper - searchLower, 1);
+debugInfo.offsets = offsets;
+debugInfo.sampleCols = unique(max(1, min(W, round([1, 0.2*W, 0.5*W, 0.8*W, W]))));
+debugInfo.localProfiles = G(:, debugInfo.sampleCols);
+debugInfo.rawProfiles = G(:, debugInfo.sampleCols);
+debugInfo.localWindowSearch = false;
+debugInfo.marginSlopeGain = 0;
+debugInfo.marginCurvGain = 0;
+debugInfo.maxWinHalf = winHalf;
+debugInfo.slabLen = slabLen;
+debugInfo.polarity = polarity;
+end
 
-y_m = G(lin_m);
-y_0 = G(lin_0);
-y_p = G(lin_p);
+function kSub = refineIndexInGradient(G, peakIdx, edgeThr, refineMode)
+[slabLenMinusOne, W] = size(G);
+k0 = min(max(peakIdx(:), 2), slabLenMinusOne-1);
 
-denom = y_m - 2*y_0 + y_p;
-denom(denom == 0) = eps;
-delta = 0.5 * (y_m - y_p) ./ denom;
-delta = max(min(delta,1),-1);
-
-offsets = k0 + delta + 0.5;
+switch lower(refineMode)
+    case 'edge-crossing'
+        km = k0 - 1;
+        lin_m = sub2ind([slabLenMinusOne, W], km, (1:W)');
+        lin_0 = sub2ind([slabLenMinusOne, W], k0, (1:W)');
+        y_m = G(lin_m);
+        y_0 = G(lin_0);
+        denom = y_0 - y_m;
+        denom(abs(denom) < eps) = eps;
+        frac = (edgeThr - y_m) ./ denom;
+        frac = max(min(frac, 1), 0);
+        kSub = km + frac;
+    otherwise
+        km = k0 - 1;
+        kp = k0 + 1;
+        lin_m = sub2ind([slabLenMinusOne, W], km, (1:W)');
+        lin_0 = sub2ind([slabLenMinusOne, W], k0, (1:W)');
+        lin_p = sub2ind([slabLenMinusOne, W], kp, (1:W)');
+        y_m = G(lin_m);
+        y_0 = G(lin_0);
+        y_p = G(lin_p);
+        denom = y_m - 2*y_0 + y_p;
+        denom(abs(denom) < eps) = eps;
+        delta = 0.5 * (y_m - y_p) ./ denom;
+        delta = max(min(delta,1),-1);
+        kSub = k0 + delta;
+end
 end
 
 function preRPEOffset = detectPreRPEMorphologyInSlab(flatSlabFilt, z0, Info)
@@ -824,6 +966,8 @@ if isempty(prefix)
     return;
 end
 
+debugSaveMode = getStructField(Info, 'debugSaveMode', '');
+
 [~, W, H] = size(intImg);
 
 ISOS_pre_smooth = imgaussfilt(ISOS_pre, [2 1]);
@@ -859,6 +1003,15 @@ end
 frameSignFrac = mean(signChangeX, 1);
 frameScore = frameResidualMean + 2*frameResidualNear + 20*frameSignFrac;
 frameIndices = selectSegmentDebugFrames(frameScore, H, Info.preISOSDebugMaxFrames, fastDebugInfo);
+
+if strcmpi(debugSaveMode, 'ransac-only')
+    for i = 1:numel(frameIndices)
+        savePreISOSOverlayFigure(prefix, intImg(:,:,frameIndices(i)), ILM(:,frameIndices(i)), NFL(:,frameIndices(i)), ...
+            ISOS_pre(:,frameIndices(i)), ISOS_fit(:,frameIndices(i)), ISOS(:,frameIndices(i)), RPE(:,frameIndices(i)), ...
+            ransacDebug, frameIndices(i), H, Info);
+    end
+    return;
+end
 
 globalNearVals = absPreFitResidual(nearMask);
 globalFarVals = absPreFitResidual(~nearMask);
@@ -1115,6 +1268,9 @@ imagesc(20*log10(intImg(:,:,f) + eps), [getStructField(Info,'noiseFloor',0), get
 colormap(gca, 'gray'); hold on;
 plot(1:W, ILM(:,f), 'r-', 'LineWidth', 1.0);
 plot(1:W, NFL(:,f), 'g-', 'LineWidth', 1.0);
+if isfield(ransacDebug, 'upperRawMatrix') && size(ransacDebug.upperRawMatrix,2) >= f
+    plot(1:W, ransacDebug.upperRawMatrix(:,f), '--', 'Color', [0.55 1.0 0.55], 'LineWidth', 1.0);
+end
 plot(1:W, ISOS_pre(:,f), 'm-', 'LineWidth', 1.0);
 plot(1:W, ISOS_fit(:,f), 'b-', 'LineWidth', 1.2);
 plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.2);
@@ -1137,15 +1293,27 @@ axis tight; hold off;
 
 subplot(2,2,2);
 plot(1:W, ISOS_pre(:,f), 'm-', 'LineWidth', 1.1); hold on;
+legendLabels = {'lower raw upper boundary'};
+if isfield(ransacDebug, 'upperRawMatrix') && size(ransacDebug.upperRawMatrix,2) >= f
+    plot(1:W, ransacDebug.upperRawMatrix(:,f), '-', 'Color', [0.25 0.9 0.25], 'LineWidth', 1.1);
+    legendLabels{end+1} = 'upper raw upper boundary'; %#ok<AGROW>
+end
 plot(1:W, ISOS_fit(:,f), 'b-', 'LineWidth', 1.2);
+legendLabels{end+1} = 'lower poly33 fit'; %#ok<AGROW>
+if isfield(ransacDebug, 'upperFitMatrix') && size(ransacDebug.upperFitMatrix,2) >= f
+    plot(1:W, ransacDebug.upperFitMatrix(:,f), '--', 'Color', [0.0 0.75 0.0], 'LineWidth', 1.2);
+    legendLabels{end+1} = 'upper poly33 fit'; %#ok<AGROW>
+end
 plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.2);
+legendLabels{end+1} = 'final ISOS'; %#ok<AGROW>
 signCols = find(signChangeX(:,f));
 if ~isempty(signCols)
     plot(signCols, ISOS_pre(signCols,f), 'ko', 'MarkerSize', 4, 'LineWidth', 1.0);
+    legendLabels{end+1} = 'sign change'; %#ok<AGROW>
 end
 title(sprintf('preISOS vs fitted/final | sign changes=%d', nnz(signChangeX(:,f))));
 xlabel('A-scan'); ylabel('Depth (px)');
-legend({'preISOS','ISOS fit','final ISOS','sign change'}, 'Location', 'best');
+legend(legendLabels, 'Location', 'best');
 grid on; hold off;
 
 subplot(2,2,3);
@@ -1199,8 +1367,14 @@ colormap(gca, 'gray'); hold on;
 
 plot(1:W, ILMframe, 'r-', 'LineWidth', 1.0, 'DisplayName', 'ILM');
 plot(1:W, NFLframe, 'g-', 'LineWidth', 1.0, 'DisplayName', 'NFL');
+if isfield(ransacDebug, 'upperRawMatrix') && size(ransacDebug.upperRawMatrix,2) >= f
+    plot(1:W, ransacDebug.upperRawMatrix(:,f), '--', 'Color', [0.55 1.0 0.55], 'LineWidth', 1.3, 'DisplayName', 'upper-loaf raw upper boundary');
+end
 plot(1:W, ISOSpreFrame, 'm-', 'LineWidth', 1.8, 'DisplayName', 'preISOS');
 plot(1:W, ISOSfitFrame, 'b-', 'LineWidth', 1.8, 'DisplayName', 'RANSAC ISOS fit');
+if isfield(ransacDebug, 'upperFitMatrix') && size(ransacDebug.upperFitMatrix,2) >= f
+    plot(1:W, ransacDebug.upperFitMatrix(:,f), '--', 'Color', [0.0 0.75 0.0], 'LineWidth', 1.6, 'DisplayName', 'upper-loaf poly33 fit');
+end
 plot(1:W, ISOSframe, 'y-', 'LineWidth', 1.4, 'DisplayName', 'final ISOS');
 plot(1:W, RPEframe, 'c-', 'LineWidth', 1.4, 'DisplayName', 'RPE');
 if ~isempty(seedIdx)
@@ -1225,28 +1399,16 @@ exportgraphics(fig, sprintf('%s_preISOS_overlay_frame%04d.png', prefix, f), 'Res
 close(fig);
 end
 
-function frameIndices = selectSegmentDebugFrames(frameScore, H, maxFrames, fastDebugInfo)
-frameIndices = [];
-
-if nargin >= 4 && isstruct(fastDebugInfo) && isfield(fastDebugInfo, 'frameIndices')
-    frameIndices = fastDebugInfo.frameIndices(:).';
-end
-
-[~, order] = sort(frameScore(:), 'descend');
-for idx = order(:).'
-    if ~ismember(idx, frameIndices)
-        frameIndices(end+1) = idx; %#ok<AGROW>
-    end
-    if numel(frameIndices) >= maxFrames
-        break;
-    end
-end
+function frameIndices = selectSegmentDebugFrames(varargin)
+H = varargin{2};
+maxFrames = varargin{3};
+frameIndices = unique(max(1, min(H, round(linspace(1, H, maxFrames)))));
 
 if isempty(frameIndices)
     frameIndices = unique(max(1, min(H, round([1, H/2, H]))));
 end
 
-frameIndices = sort(frameIndices(1:min(numel(frameIndices), maxFrames)));
+frameIndices = sort(frameIndices(:).');
 end
 
 function value = getStructField(s, name, defaultValue)

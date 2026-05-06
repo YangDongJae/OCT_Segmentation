@@ -118,6 +118,18 @@ else
     expName = 'default';
 end
 paths = createDataPaths(Info.root, Info.datasetId, vol, subvol, expName);
+
+% Phase stabilization 캐시 경로를 분할별로 독립시킴 (배열 크기 호환성 문제 해결)
+% 예: 4분할/16분할/36분할마다 다른 캐시 사용
+scanFrameSuffix = sprintf('vol%02d_sub%02d', vol, subvol);
+datasetPrefix = sprintf('d%d', Info.datasetId);
+subdivStr = sprintf('%dx%d', Info.subdivFactors(1), Info.subdivFactors(2));
+numSubvols = Info.subdivFactors(1) * Info.subdivFactors(2);
+paths.phaseStab = fullfile(paths.dirs.phase_stab, ...
+    sprintf('%s_PhaseStab_%s_%ddiv_%s.mat', datasetPrefix, subdivStr, numSubvols, scanFrameSuffix));
+paths.cumPhase = fullfile(paths.dirs.phase_stab, ...
+    sprintf('%s_CumPhase_%s_%ddiv_%s.mat', datasetPrefix, subdivStr, numSubvols, scanFrameSuffix));
+
 debugDumpCfg = buildDebugDumpConfig(paths, Info, vol, subvol);
 
 if debugDumpCfg.enabled
@@ -147,6 +159,12 @@ for frame = 1:Info.numImgFrames
     fringes(:,:,frame) = processFrame(fid, vol, frameShift + frame, firstRawLine, numRawLines, Info, frameDumpCfg);
 end
 fprintf(repmat('\b', [1,numel(str)]));
+
+% Save raw fringes (phase stabilization 이전) - 기존 fringes 경로에 _raw 접미사 추가
+frPathRaw = strrep(paths.fringes, '.mat', '_raw.mat');
+fprintf('Saving raw fringes to %s ...\n', frPathRaw);
+save(frPathRaw, 'fringes', '-v7.3');
+fprintf('Raw fringes saved.\n');
 
 if debugDumpCfg.enabled
     appendDebugLog(debugDumpCfg.logFile, 'Completed raw frame processing for %d frames.', Info.numImgFrames);
@@ -204,7 +222,26 @@ doSegmentation = Info.CAOenable || Info.ISAMenable || Info.saveFlattened || Info
 
 if doSegmentation
     if exist(paths.layers, 'file') && ~Info.segmentOnly
-        load(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
+        layerData = load(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE', 'ISOS_fit', 'ISOS_refined', 'ISOS_output');
+        ILM = layerData.ILM;
+        NFL = layerData.NFL;
+        ISOS = layerData.ISOS;
+        RPE = layerData.RPE;
+        if isfield(layerData, 'ISOS_fit')
+            ISOS_fit = layerData.ISOS_fit;
+        else
+            ISOS_fit = ISOS;
+        end
+        if isfield(layerData, 'ISOS_refined')
+            ISOS_refined = layerData.ISOS_refined;
+        else
+            ISOS_refined = ISOS;
+        end
+        if isfield(layerData, 'ISOS_output')
+            ISOS_output = layerData.ISOS_output;
+        else
+            ISOS_output = selectSavedISOSSurface(ISOS_refined, ISOS_fit, Info);
+        end
     else
         Info.segDebugDir = paths.seg_debug_dir;
         Info.segDebugPrefix = paths.seg_debug_prefix;
@@ -215,23 +252,36 @@ if doSegmentation
             saveStageVolumeDump(intImg, 'intensity_for_segmentation', debugDumpCfg, Info, struct('domain', 'abs(img).^2'));
             appendDebugLog(debugDumpCfg.logFile, 'Segmentation input intensity prepared.');
         end
-        [ILM, NFL, ISOS, RPE] = segmentPRLNFL(intImg,Info);
-        save(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE');
+        [ILM, NFL, ISOS, RPE, ISOS_fit] = segmentPRLNFL(intImg,Info);
+        ISOS_refined = ISOS;
+        ISOS_output = selectSavedISOSSurface(ISOS_refined, ISOS_fit, Info);
+        ISOS = ISOS_output;
+        save(paths.layers, 'ILM', 'NFL', 'ISOS', 'RPE', 'ISOS_fit', 'ISOS_refined', 'ISOS_output');
         clear intImg;
 
         % Save segmentation debug images (3 representative frames)
-        saveSegmentationDebugImages(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol);
+        saveSegmentationDebugImages(img, ILM, NFL, ISOS_output, ISOS_fit, RPE, paths, Info, vol, subvol);
     end
 
     % B-scan with segmentation overlay (실험별 bscan 디렉토리)
-    saveBscanOverlay(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol);
+    saveBscanOverlay(img, ILM, NFL, ISOS_output, ISOS_fit, RPE, paths, Info, vol, subvol);
 
     % ISOS / RPE en-face 이미지 저장 (실험별 enface 디렉토리)
-    saveISOSRPEEnface(img, ISOS, RPE, paths, Info, vol, subvol);
+    saveISOSRPEEnface(img, ISOS_output, ISOS_fit, RPE, paths, Info, vol, subvol);
+
+    % Phase stabilization 비교 이미지 저장 (per-subvol individual)
+    if isfield(Info, 'savePhaseStabComparison') && Info.savePhaseStabComparison
+        savePhaseStabComparisonImages(img, ISOS_output, RPE, paths, Info, vol, subvol);
+    end
+
+    % Voronoi ownership map 저장 (dataset+vol level, 한 번만)
+    if isfield(Info, 'saveVoronoiOwnership') && Info.saveVoronoiOwnership
+        saveVoronoiOwnership(paths, Info, vol);
+    end
 end
 
 if Info.segmentOnly
-    clear img imgFull ILM NFL ISOS RPE fringes phaseStabData intImg;
+    clear img imgFull ILM NFL ISOS ISOS_fit ISOS_refined ISOS_output RPE fringes phaseStabData intImg;
     close all hidden;
     drawnow;
     fclose(fid);
@@ -842,21 +892,23 @@ end
 
 end
 
-%% Save Segmentation Debug Images (3 frames per subvolume)
-function saveSegmentationDebugImages(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol)
-% Saves 3 representative frames (start, middle, end) with segmentation overlay
+%% Save Segmentation Debug Images (uniform sampled frames per subvolume)
+function saveSegmentationDebugImages(img, ILM, NFL, ISOS, ISOS_fit, RPE, paths, Info, vol, subvol)
+% Saves uniformly sampled frames with segmentation overlay
 % as PNG images for debug/verification purposes
+
+if strcmpi(getfieldwithdefault(Info, 'debugSaveMode', ''), 'ransac-only')
+    return;
+end
 
 [~, W, H] = size(img);
 
-% Select 3 representative frame indices (start, middle, end)
-frameIndices = round([1, H/2, H]);
-frameIndices = max(1, min(H, frameIndices));  % Clamp to valid range
-frameLabels = {'start', 'mid', 'end'};
+sampleCount = getConfiguredSampleCount(Info, H);
+frameIndices = selectUniformFrameSamples(H, sampleCount);
 
-fprintf('Saving segmentation debug images for vol %d, subvol %d...\n', vol, subvol);
+fprintf('Saving %d segmentation debug images for vol %d, subvol %d...\n', numel(frameIndices), vol, subvol);
 
-for i = 1:3
+for i = 1:numel(frameIndices)
     f = frameIndices(i);
 
     % Create figure (invisible to avoid UI flicker)
@@ -872,11 +924,16 @@ for i = 1:3
     % Plot segmentation layers
     plot(1:W, ILM(:,f), 'r-', 'LineWidth', 1.5, 'DisplayName', 'ILM');
     plot(1:W, NFL(:,f), 'g-', 'LineWidth', 1.5, 'DisplayName', 'NFL');
-    plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.5, 'DisplayName', 'ISOS');
+    if shouldUseISOSFitForSavedOutputs(Info)
+        plot(1:W, ISOS(:,f), 'b--', 'LineWidth', 1.5, 'DisplayName', 'ISOS fit (saved)');
+    else
+        plot(1:W, ISOS_fit(:,f), 'b--', 'LineWidth', 1.2, 'DisplayName', 'ISOS fit');
+        plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.5, 'DisplayName', 'ISOS');
+    end
     plot(1:W, RPE(:,f), 'c-', 'LineWidth', 2.0, 'DisplayName', 'RPE');
 
     legend('Location', 'northeast', 'FontSize', 8);
-    title(sprintf('Vol %d | Subvol %d | Frame %d/%d (%s)', vol, subvol, f, H, frameLabels{i}), 'FontSize', 12);
+    title(sprintf('Vol %d | Subvol %d | Frame %d/%d | sample %d/%d', vol, subvol, f, H, i, numel(frameIndices)), 'FontSize', 12);
     xlabel('A-scan'); ylabel('Depth (pixels)');
     axis tight; hold off;
 
@@ -910,7 +967,7 @@ for i = 1:3
         paths.datasetId, vol, subvol), 'FontSize', 14, 'FontWeight', 'bold');
 
     % Save as PNG
-    outputFile = sprintf('%s_frame%04d_%s.png', paths.seg_debug_prefix, f, frameLabels{i});
+    outputFile = sprintf('%s_frame%04d.png', paths.seg_debug_prefix, f);
     exportgraphics(fig, outputFile, 'Resolution', 150);
 
     % Close figure
@@ -921,19 +978,38 @@ fprintf('Segmentation debug images saved to: %s\n', paths.seg_debug_dir);
 end
 
 %% Save B-scan with Segmentation Overlay (every N-th frame)
-function saveBscanOverlay(img, ILM, NFL, ISOS, RPE, paths, Info, vol, subvol)
+function saveBscanOverlay(img, ILM, NFL, ISOS, ISOS_fit, RPE, paths, Info, vol, subvol)
 % B-scan 이미지에 세그멘테이션 라인을 오버레이하여 PNG로 저장
-% 매 skipN번째 프레임마다 저장 (기본 50프레임 간격)
+% Info.bscanRandomSample == true 인 경우 랜덤 샘플링 (최대 Info.bscanMaxFramesPerSubvol)
+% 그 외에는 균등 샘플링 (Info.saveFrameSampleCount, default 300)
 
 [~, W, H] = size(img);
 
-skipN = 50;  % 50프레임마다 1장 저장
-frameIndices = 1:skipN:H;
+useRandom = isfield(Info, 'bscanRandomSample') && Info.bscanRandomSample;
+if useRandom
+    if isfield(Info, 'bscanMaxFramesPerSubvol') && ~isempty(Info.bscanMaxFramesPerSubvol)
+        maxFrames = round(Info.bscanMaxFramesPerSubvol);
+    else
+        maxFrames = 50;
+    end
+    sampleCount = min(H, max(1, maxFrames));
+    if isfield(Info, 'bscanRandomSeed') && ~isempty(Info.bscanRandomSeed)
+        rngState = rng();
+        rng(Info.bscanRandomSeed + 100*vol + subvol);
+        frameIndices = sort(randperm(H, sampleCount));
+        rng(rngState);
+    else
+        frameIndices = sort(randperm(H, sampleCount));
+    end
+else
+    sampleCount = getConfiguredSampleCount(Info, H);
+    frameIndices = selectUniformFrameSamples(H, sampleCount);
+end
 
-fprintf('Saving %d B-scan overlay images for vol %d, subvol %d...\n', ...
-    length(frameIndices), vol, subvol);
+fprintf('Saving %d B-scan overlay images for vol %d, subvol %d (%s)...\n', ...
+    numel(frameIndices), vol, subvol, ternary(useRandom, 'random', 'uniform'));
 
-for idx = 1:length(frameIndices)
+for idx = 1:numel(frameIndices)
     f = frameIndices(idx);
 
     % Create figure (invisible)
@@ -947,7 +1023,12 @@ for idx = 1:length(frameIndices)
     % Segmentation layer overlay
     plot(1:W, ILM(:,f),  'r-', 'LineWidth', 1.2, 'DisplayName', 'ILM');
     plot(1:W, NFL(:,f),  'g-', 'LineWidth', 1.2, 'DisplayName', 'NFL');
-    plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.2, 'DisplayName', 'ISOS');
+    if shouldUseISOSFitForSavedOutputs(Info)
+        plot(1:W, ISOS(:,f), 'b--', 'LineWidth', 1.4, 'DisplayName', 'ISOS fit (saved)');
+    else
+        plot(1:W, ISOS_fit(:,f), 'b--', 'LineWidth', 1.2, 'DisplayName', 'ISOS fit');
+        plot(1:W, ISOS(:,f), 'y-', 'LineWidth', 1.2, 'DisplayName', 'ISOS');
+    end
     plot(1:W, RPE(:,f),  'c-', 'LineWidth', 1.5, 'DisplayName', 'RPE');
 
     legend('Location', 'northeast', 'FontSize', 7);
@@ -966,10 +1047,11 @@ fprintf('B-scan overlay images saved to: %s\n', paths.bscan_dir);
 end
 
 %% Save ISOS and RPE En-face Images
-function saveISOSRPEEnface(img, ISOS, RPE, paths, Info, vol, subvol)
+function saveISOSRPEEnface(img, ISOS, ISOS_fit, RPE, paths, Info, vol, subvol)
 % ISOS와 RPE 레이어 기준 en-face 프로젝션 이미지 저장
 %   1) ISOS en-face: ISOS 레이어 중심 ±2 pixel 평균 프로젝션
-%   2) RPE en-face:  RPE 레이어 중심 ±2 pixel 평균 프로젝션
+%   2) ISOS fit en-face: ISOS_fit 레이어 중심 ±2 pixel 평균 프로젝션
+%   3) RPE en-face:  RPE 레이어 중심 ±2 pixel 평균 프로젝션
 
 fprintf('Saving ISOS/RPE en-face images for vol %d, subvol %d...\n', vol, subvol);
 
@@ -978,50 +1060,63 @@ absImg = abs(img);
 
 % --- ISOS en-face: ISOS ± 2 pixel 평균 ---
 halfW = 2;
-enFaceISOS = zeros(Nx, Ny);
-for y = 1:Ny
-    for x = 1:Nx
-        zCenter = round(ISOS(x, y));
-        if isnan(zCenter) || zCenter < 1 || zCenter > Nz
-            continue;
-        end
-        zLo = max(1, zCenter - halfW);
-        zHi = min(Nz, zCenter + halfW);
-        enFaceISOS(x, y) = mean(absImg(zLo:zHi, x, y));
-    end
-end
+enFaceISOS = computeLayerEnface(absImg, ISOS, halfW, Nz, Nx, Ny);
+
+% --- ISOS fit en-face: ISOS_fit ± 2 pixel 평균 ---
+enFaceISOSFit = computeLayerEnface(absImg, ISOS_fit, halfW, Nz, Nx, Ny);
 
 % --- RPE en-face: RPE ± 2 pixel 평균 ---
-enFaceRPE = zeros(Nx, Ny);
-for y = 1:Ny
-    for x = 1:Nx
-        zCenter = round(RPE(x, y));
-        if isnan(zCenter) || zCenter < 1 || zCenter > Nz
-            continue;
-        end
-        zLo = max(1, zCenter - halfW);
-        zHi = min(Nz, zCenter + halfW);
-        enFaceRPE(x, y) = mean(absImg(zLo:zHi, x, y));
-    end
-end
+enFaceRPE = computeLayerEnface(absImg, RPE, halfW, Nz, Nx, Ny);
 
 % dB 변환 및 uint16 스케일링
 enFaceISOS_dB = 20*log10(enFaceISOS + eps);
+enFaceISOSFit_dB = 20*log10(enFaceISOSFit + eps);
 enFaceRPE_dB  = 20*log10(enFaceRPE + eps);
 
 enFaceISOS_uint16 = uint16(max(enFaceISOS_dB, 0) / Info.dBRange * 65535);
+enFaceISOSFit_uint16 = uint16(max(enFaceISOSFit_dB, 0) / Info.dBRange * 65535);
 enFaceRPE_uint16  = uint16(max(enFaceRPE_dB, 0) / Info.dBRange * 65535);
 
 % 파일 존재 시 삭제 (기존 파일 덮어쓰기)
 if exist(paths.enface_isos, 'file'), delete(paths.enface_isos); end
+if exist(paths.enface_isos_fit, 'file'), delete(paths.enface_isos_fit); end
 if exist(paths.enface_rpe, 'file'),  delete(paths.enface_rpe);  end
 
 imwrite(enFaceISOS_uint16.', paths.enface_isos);
+imwrite(enFaceISOSFit_uint16.', paths.enface_isos_fit);
 imwrite(enFaceRPE_uint16.',  paths.enface_rpe);
 
 fprintf('  ISOS en-face saved: %s  (size: %dx%d)\n', paths.enface_isos, Nx, Ny);
+fprintf('  ISOS fit en-face saved: %s  (size: %dx%d)\n', paths.enface_isos_fit, Nx, Ny);
 fprintf('  RPE  en-face saved: %s  (size: %dx%d)\n', paths.enface_rpe,  Nx, Ny);
 
+end
+
+function ISOS_output = selectSavedISOSSurface(ISOS_refined, ISOS_fit, Info)
+if shouldUseISOSFitForSavedOutputs(Info)
+    ISOS_output = ISOS_fit;
+else
+    ISOS_output = ISOS_refined;
+end
+end
+
+function tf = shouldUseISOSFitForSavedOutputs(Info)
+tf = isfield(Info, 'outputUseISOSFit') && Info.outputUseISOSFit;
+end
+
+function enFace = computeLayerEnface(absImg, layerSurface, halfW, Nz, Nx, Ny)
+enFace = zeros(Nx, Ny);
+for y = 1:Ny
+    for x = 1:Nx
+        zCenter = round(layerSurface(x, y));
+        if isnan(zCenter) || zCenter < 1 || zCenter > Nz
+            continue;
+        end
+        zLo = max(1, zCenter - halfW);
+        zHi = min(Nz, zCenter + halfW);
+        enFace(x, y) = mean(absImg(zLo:zHi, x, y));
+    end
+end
 end
 
 function cfg = buildDebugDumpConfig(paths, Info, vol, subvol)
@@ -1040,10 +1135,10 @@ cfg.logFile = paths.debug_log;
 if isfield(Info, 'debugDumpMaxFrames') && ~isempty(Info.debugDumpMaxFrames)
     maxFrames = max(1, round(Info.debugDumpMaxFrames));
 else
-    maxFrames = 3;
+    maxFrames = getConfiguredSampleCount(Info, Info.numImgFrames);
 end
 
-cfg.frameIndices = unique(max(1, min(Info.numImgFrames, round(linspace(1, Info.numImgFrames, maxFrames)))));
+cfg.frameIndices = selectUniformFrameSamples(Info.numImgFrames, maxFrames);
 end
 
 function frameDumpCfg = getFrameDumpConfig(cfg, frame)
@@ -1143,8 +1238,13 @@ end
 save(stageFile, 'stageDump', '-v7.3');
 
 fig = figure('Visible', 'off', 'Position', [100, 100, 1500, 450]);
-for i = 1:numel(frameIndices)
-    subplot(1, numel(frameIndices), i);
+previewCount = min(numel(frameIndices), 16);
+previewSel = selectUniformFrameSamples(numel(frameIndices), previewCount);
+previewCols = min(4, previewCount);
+previewRows = ceil(previewCount / previewCols);
+for k = 1:numel(previewSel)
+    i = previewSel(k);
+    subplot(previewRows, previewCols, k);
     showDumpImage(stageDump.previewFrames{i}, stageName, Info);
     title(sprintf('%s | frame %d', stageName, frameIndices(i)), 'Interpreter', 'none');
     xlabel('A-scan'); ylabel('Depth');
@@ -1217,10 +1317,219 @@ fclose(fid);
 fprintf('[DEBUG] %s\n', msg);
 end
 
+function frameIndices = selectUniformFrameSamples(totalFrames, requestedSamples)
+if totalFrames <= 0 || requestedSamples <= 0
+    frameIndices = [];
+    return;
+end
+
+sampleCount = min(totalFrames, max(1, round(requestedSamples)));
+frameIndices = unique(max(1, min(totalFrames, round(linspace(1, totalFrames, sampleCount)))));
+
+if numel(frameIndices) < sampleCount
+    missing = setdiff(1:totalFrames, frameIndices, 'stable');
+    needed = min(sampleCount - numel(frameIndices), numel(missing));
+    frameIndices = sort([frameIndices, missing(1:needed)]);
+end
+end
+
+function sampleCount = getConfiguredSampleCount(Info, totalFrames)
+if isfield(Info, 'saveFrameSampleCount') && ~isempty(Info.saveFrameSampleCount)
+    sampleCount = round(Info.saveFrameSampleCount);
+else
+    sampleCount = 300;
+end
+sampleCount = min(totalFrames, max(1, sampleCount));
+end
+
 function value = getfieldwithdefault(s, fieldName, defaultValue)
 if isfield(s, fieldName)
     value = s.(fieldName);
 else
     value = defaultValue;
 end
+end
+
+function out = ternary(cond, a, b)
+if cond
+    out = a;
+else
+    out = b;
+end
+end
+
+%% Phase stabilization 비교용 per-subvol en-face 이미지 저장
+function savePhaseStabComparisonImages(img, ISOS, RPE, paths, Info, vol, subvol) %#ok<INUSD>
+% 서브볼륨별 phase stabilization 결과 비교 이미지를 individual하게 저장
+%   1) En-face |projection|     : ISOS → (ISOS+RPE)/2 슬랩 complex projection의 magnitude
+%   2) En-face projection phase : 동일 projection의 phase (선택적, PNG only)
+%   3) En-face √intensity       : sqrt(|img|) 의 Z 평균
+
+if ~exist(paths.phase_stab_compare_dir, 'dir')
+    mkdir(paths.phase_stab_compare_dir);
+end
+
+Nz = size(img, 1);
+
+% Slab bounds (PRL 영역)
+ISOSv = ISOS(:); ISOSv = ISOSv(~isnan(ISOSv));
+RPEv  = RPE(:);  RPEv  = RPEv(~isnan(RPEv));
+if isempty(ISOSv) || isempty(RPEv)
+    fprintf('  PhaseStabCompare: ISOS/RPE all-NaN, skipping subvol %d.\n', subvol);
+    return;
+end
+PRLstart = max(1, floor(min(ISOSv)));
+PRLend   = min(Nz, ceil(max(RPEv)));
+if PRLend <= PRLstart
+    fprintf('  PhaseStabCompare: invalid PRL range, skipping.\n');
+    return;
+end
+
+% imgSlab: [Nx Ny Nzs] (MATLAB CAO 부분과 동일한 permute)
+imgSlab = permute(img(PRLstart:PRLend, :, :), [2 3 1]);
+
+% Slab-relative 레이어
+ISOSslab = ISOS - PRLstart + 1;
+RPEslab  = RPE  - PRLstart + 1;
+midSlab  = (ISOSslab + RPEslab) / 2;
+
+% Phase slope removal (CAO_Full_Pipeline / Python projBtwnLayers와 동일)
+FACz = imgSlab(:,:,2:end) .* conj(imgSlab(:,:,1:end-1));
+phaseSlope = angle(mean(FACz, 'all'));
+N = PRLend - PRLstart + 1;
+zIdx = ceil(-N/2):ceil(N/2)-1;
+ramp = reshape(exp(-1i * phaseSlope * zIdx), 1, 1, []);
+imgSlabComp = imgSlab .* ramp;
+
+% Projection (ISOSslab → midSlab)
+enFaceProj = projBtwnLayers(imgSlabComp, ISOSslab, midSlab);
+
+% √intensity en-face (전체 z 평균)
+enFaceSqrtInt = mean(sqrt(abs(img)), 1);     % [1 Nx Ny]
+enFaceSqrtInt = squeeze(enFaceSqrtInt);      % [Nx Ny]
+
+% --- 저장: |projection| ---
+projAbs = abs(enFaceProj);
+projAbsNorm = projAbs / max(projAbs(:) + eps);
+projAbs_uint16 = uint16(projAbsNorm * 65535);
+if exist(paths.phase_stab_proj_tif, 'file'), delete(paths.phase_stab_proj_tif); end
+imwrite(projAbs_uint16.', paths.phase_stab_proj_tif);
+saveColormappedPng(projAbs.', 'gray', sprintf('En-face |projection| | d%d vol%d sub%d', ...
+    paths.datasetId, vol, subvol), paths.phase_stab_proj_png);
+
+% --- 저장: projection phase ---
+projPhase = angle(enFaceProj);
+saveColormappedPng(projPhase.', 'twilight', ...
+    sprintf('En-face projection phase | d%d vol%d sub%d', paths.datasetId, vol, subvol), ...
+    paths.phase_stab_proj_phase_png, [-pi pi]);
+
+% --- 저장: √intensity ---
+sqrtIntNorm = enFaceSqrtInt / max(enFaceSqrtInt(:) + eps);
+sqrtInt_uint16 = uint16(sqrtIntNorm * 65535);
+if exist(paths.phase_stab_sqrtint_tif, 'file'), delete(paths.phase_stab_sqrtint_tif); end
+imwrite(sqrtInt_uint16.', paths.phase_stab_sqrtint_tif);
+saveColormappedPng(enFaceSqrtInt.', 'gray', sprintf('En-face √intensity (mean Z) | d%d vol%d sub%d', ...
+    paths.datasetId, vol, subvol), paths.phase_stab_sqrtint_png);
+
+fprintf('  PhaseStabCompare saved (subvol %d): %s\n', subvol, paths.phase_stab_compare_dir);
+end
+
+function saveColormappedPng(data2D, cmapName, titleStr, outFile, climOverride)
+% Helper: 2D 배열을 colormapped PNG로 저장
+fig = figure('Visible', 'off', 'Position', [100, 100, 900, 800]);
+ax = axes(fig);
+if nargin >= 5 && ~isempty(climOverride)
+    imagesc(ax, data2D, climOverride);
+else
+    imagesc(ax, data2D);
+end
+axis(ax, 'image'); axis(ax, 'xy');
+try
+    colormap(ax, cmapName);
+catch
+    colormap(ax, 'gray');
+end
+colorbar(ax);
+title(ax, titleStr, 'Interpreter', 'none');
+xlabel(ax, 'X'); ylabel(ax, 'Y');
+exportgraphics(fig, outFile, 'Resolution', 150);
+close(fig);
+end
+
+%% Voronoi ownership map (dataset/vol level, 1회 저장)
+function saveVoronoiOwnership(paths, Info, vol)
+if exist(paths.voronoi_png, 'file') && exist(paths.voronoi_mat, 'file')
+    return;
+end
+if ~exist(paths.voronoi_dir, 'dir')
+    mkdir(paths.voronoi_dir);
+end
+
+nX = Info.subdivFactors(1);
+nY = Info.subdivFactors(2);
+FULL_X = Info.numResampLines;
+FULL_Y = Info.numScanFrames;
+SUB_X  = Info.numImgLines;
+SUB_Y  = Info.numImgFrames;
+
+centerX = round(linspace(SUB_X/2, FULL_X - SUB_X/2, nX));
+centerY = round(linspace(SUB_Y/2, FULL_Y - SUB_Y/2, nY));
+halfX = round(SUB_X/2);
+halfY = round(SUB_Y/2);
+
+metas = repmat(struct('sv',0,'cx',0,'cy',0,'xs',0,'xe',0,'ys',0,'ye',0), 1, nX*nY);
+for sv = 1:(nX*nY)
+    mi = mod(sv-1, nX) + 1;        % MATLAB column-major (ind2sub)
+    ni = floor((sv-1)/nX) + 1;
+    cx = centerX(mi);
+    cy = centerY(ni);
+    metas(sv).sv = sv;
+    metas(sv).cx = cx;
+    metas(sv).cy = cy;
+    metas(sv).xs = max(1, cx - halfX + 1);
+    metas(sv).xe = min(FULL_X, cx - halfX + SUB_X);
+    metas(sv).ys = max(1, cy - halfY + 1);
+    metas(sv).ye = min(FULL_Y, cy - halfY + SUB_Y);
+end
+
+owner = zeros(FULL_X, FULL_Y, 'uint8');
+best  = inf(FULL_X, FULL_Y);
+[Xg, Yg] = ndgrid(1:FULL_X, 1:FULL_Y);
+for sv = 1:numel(metas)
+    m = metas(sv);
+    cover = false(FULL_X, FULL_Y);
+    cover(m.xs:m.xe, m.ys:m.ye) = true;
+    d2 = (double(Xg) - m.cx).^2 + (double(Yg) - m.cy).^2;
+    assignMask = cover & (d2 < best);
+    owner(assignMask) = sv;
+    best(assignMask) = d2(assignMask);
+end
+
+save(paths.voronoi_mat, 'owner', 'metas', 'nX', 'nY', 'FULL_X', 'FULL_Y', 'SUB_X', 'SUB_Y', '-v7.3');
+
+% Visualization
+fig = figure('Visible', 'off', 'Position', [100 100 900 800]);
+ax = axes(fig);
+imagesc(ax, owner.'); axis(ax, 'image'); axis(ax, 'xy');
+try
+    colormap(ax, 'lines');
+catch
+    colormap(ax, 'jet');
+end
+caxis(ax, [0 nX*nY]);
+colorbar(ax);
+hold(ax, 'on');
+for sv = 1:numel(metas)
+    m = metas(sv);
+    plot(ax, m.cx, m.cy, 'w+', 'MarkerSize', 12, 'LineWidth', 2);
+    text(ax, m.cx, m.cy + 60, sprintf('sub%d', m.sv), ...
+        'Color', 'w', 'HorizontalAlignment', 'center', 'FontWeight', 'bold');
+end
+hold(ax, 'off');
+title(ax, sprintf('Voronoi Ownership | d%d vol%d | %dx%d', paths.datasetId, vol, nX, nY));
+xlabel(ax, 'X'); ylabel(ax, 'Y');
+exportgraphics(fig, paths.voronoi_png, 'Resolution', 150);
+close(fig);
+
+fprintf('  Voronoi ownership saved: %s\n', paths.voronoi_png);
 end

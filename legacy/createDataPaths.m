@@ -70,12 +70,19 @@ dirStructure.phase_stab = fullfile(dataPath, 'processed', 'phase_stab');
 % 실험별 디렉토리
 dirStructure.layers = fullfile(expBase, 'layers');
 
-% 데이터셋/서브볼륨별 하위 폴더 생성 (bscan/enface/debug)
-dirStructure.bscan = fullfile(expBase, 'bscan', datasetPrefix, subvolFolder);
-dirStructure.enface = fullfile(expBase, 'enface', datasetPrefix, subvolFolder);
+% --- Flat 디렉토리 (모든 서브볼륨 파일이 하나의 폴더에 모임; 파일명에 vol/sub 인코딩) ---
+% 유지보수 편의를 위해 데이터셋 단위까지만 폴더 분리
+dirStructure.bscan = fullfile(expBase, 'bscan', datasetPrefix);
+dirStructure.enface = fullfile(expBase, 'enface', datasetPrefix);
+dirStructure.phase_stab_compare = fullfile(expBase, 'phase_stab_compare', datasetPrefix);
+
+% --- Nested 디렉토리 (서브볼륨당 다수 파일이 생성되어 유지) ---
 dirStructure.seg_debug = fullfile(expBase, 'debug', datasetPrefix, subvolFolder);
 dirStructure.raw_dump = fullfile(dirStructure.seg_debug, 'raw_dump');
 dirStructure.stage_dump = fullfile(dirStructure.seg_debug, 'stage_dump');
+
+% Voronoi ownership map (dataset/vol 단위 1회) — phase_stab_compare 옆 voronoi/ 폴더
+dirStructure.voronoi = fullfile(expBase, 'phase_stab_compare', datasetPrefix, '_voronoi');
 
 % Metadata 디렉토리
 dirStructure.metadata = fullfile(dataPath, 'metadata');
@@ -130,11 +137,11 @@ paths.cao_quad_xy = fullfile(dirStructure.cao_quad_xy, ...
 paths.layers = fullfile(dirStructure.layers, ...
     sprintf('%s_Int_%s_Layers.mat', datasetPrefix, scanFrameSuffix));
 
-% Phase stabilization cache 경로 (공유)
+% Phase stabilization cache 경로 (기본값, MHzISAM_1050_ProcessWiderVolumes.m에서 오버라이드됨)
 paths.phaseStab = fullfile(dirStructure.phase_stab, ...
     sprintf('%s_PhaseStab_%s.mat', datasetPrefix, scanFrameSuffix));
 
-% CumPhase 경로 (공유)
+% CumPhase 경로 (기본값, MHzISAM_1050_ProcessWiderVolumes.m에서 오버라이드됨)
 paths.cumPhase = fullfile(dirStructure.phase_stab, ...
     sprintf('%s_CumPhase_%s.mat', datasetPrefix, scanFrameSuffix));
 
@@ -156,6 +163,8 @@ paths.bscan_prefix = fullfile(dirStructure.bscan, ...
 % En-face 이미지 경로 (실험별)
 paths.enface_isos = fullfile(dirStructure.enface, ...
     sprintf('%s_EnFace_ISOS_%s.tif', datasetPrefix, scanFrameSuffix));
+paths.enface_isos_fit = fullfile(dirStructure.enface, ...
+    sprintf('%s_EnFace_ISOSFit_%s.tif', datasetPrefix, scanFrameSuffix));
 paths.enface_rpe = fullfile(dirStructure.enface, ...
     sprintf('%s_EnFace_RPE_%s.tif', datasetPrefix, scanFrameSuffix));
 paths.enface_prl = fullfile(dirStructure.enface, ...
@@ -187,5 +196,25 @@ paths.img_flattened = fullfile(dirStructure.bscan, ...
     sprintf('%s_IntFlat_%s.tif', datasetPrefix, scanFrameSuffix));
 paths.img_phase = fullfile(dirStructure.bscan, ...
     sprintf('%s_Phi_%s.tif', datasetPrefix, scanFrameSuffix));
+
+% === Phase stabilization 비교 이미지 (per-subvol) ===
+paths.phase_stab_compare_dir = dirStructure.phase_stab_compare;
+paths.phase_stab_proj_png = fullfile(dirStructure.phase_stab_compare, ...
+    sprintf('%s_PhaseStab_EnfaceProj_%s.png', datasetPrefix, scanFrameSuffix));
+paths.phase_stab_proj_tif = fullfile(dirStructure.phase_stab_compare, ...
+    sprintf('%s_PhaseStab_EnfaceProj_%s.tif', datasetPrefix, scanFrameSuffix));
+paths.phase_stab_proj_phase_png = fullfile(dirStructure.phase_stab_compare, ...
+    sprintf('%s_PhaseStab_EnfaceProjPhase_%s.png', datasetPrefix, scanFrameSuffix));
+paths.phase_stab_sqrtint_png = fullfile(dirStructure.phase_stab_compare, ...
+    sprintf('%s_PhaseStab_EnfaceSqrtInt_%s.png', datasetPrefix, scanFrameSuffix));
+paths.phase_stab_sqrtint_tif = fullfile(dirStructure.phase_stab_compare, ...
+    sprintf('%s_PhaseStab_EnfaceSqrtInt_%s.tif', datasetPrefix, scanFrameSuffix));
+
+% Voronoi ownership map (dataset/vol-level)
+paths.voronoi_dir = dirStructure.voronoi;
+paths.voronoi_png = fullfile(dirStructure.voronoi, ...
+    sprintf('%s_Voronoi_vol%02d.png', datasetPrefix, vol));
+paths.voronoi_mat = fullfile(dirStructure.voronoi, ...
+    sprintf('%s_Voronoi_vol%02d.mat', datasetPrefix, vol));
 
 end

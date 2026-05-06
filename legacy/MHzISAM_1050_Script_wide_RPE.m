@@ -7,17 +7,21 @@ clc;
 root = 'D:\260122';
 % Info 파일을 calibration 폴더에서 로드
 load(fullfile(root, 'cal\info.mat'),'Info');
-fileNames = {'d2.data','d4.data','d5.data'};
+fileNames = {'d5.data'};
 
 % 실행 모드 설정
-Info.clusterOnly = true;
+Info.clusterOnly = false;
 
 % 실험명 설정 (모든 출력이 experiments/{experimentName}/ 하위에 저장됨)
 if Info.clusterOnly
-    Info.experimentName = 'intensity_cluster_curved_rect_k4_intensity_only_ransac_poly33_top';
+    Info.experimentName = 'intensity_cluster_two_loaf_d2_subvol1to4_k4_intensity_only';
 else
-    Info.experimentName = 'baseline';
+    Info.experimentName = 'preISOS_lower_loaf_poly33_narrowband_edgecross_refine';
 end
+
+experimentBaseDir = fullfile(root, 'data', 'experiments', Info.experimentName);
+fprintf('Experiment: %s\n', Info.experimentName);
+fprintf('Experiments dir: %s\n', experimentBaseDir);
 
 % 데이터 파일이 있는 디렉토리 (새 구조)
 dataConfigDir = fullfile(root, 'data', 'raw', 'config');
@@ -49,8 +53,8 @@ Info.doResampleB = true;
 Info.doResampleBFilt = false;
 Info.numResampLines = 2000;
 Info.subdivFactors = [2 2];    % 4개 subvolume으로 분할 (2x2)
-Info.numImgLines = 1112;       % 약 20% 오버랩 (2000/1.8 ≈ 1112)
-Info.numImgFrames = 1112;      % 약 20% 오버랩
+Info.numImgLines = 1112;        % 20% 오버랩 유지 (스트라이드 320px)
+Info.numImgFrames = 1112;       % 20% 오버랩 유지 (스트라이드 320px)
 
 % Signal Window Parameters
 Info.noiseFloor = 0;
@@ -62,18 +66,37 @@ Info.autoDisp = false;
 
 % Segmentation Parameters
 Info.segmentFigureOn = true;    % 세그멘테이션 진행도 프레임별 시각화 ON
-Info.debugDumpOn = true;        % Raw signal/stage dump 활성화
-Info.debugDumpMaxFrames = 3;    % start/mid/end 대표 프레임 저장
+Info.debugSaveMode = 'ransac-only'; % debug에서는 RANSAC 포인트 overlay 이미지만 저장
+Info.debugDumpOn = false;       % Raw signal/stage dump 비활성화
+Info.debugDumpMaxFrames = 300;  % 균등 샘플 300프레임 저장
 Info.preISOSDebugOn = true;     % preISOS 실패 원인 추적용 디버그 저장
-Info.preISOSDebugMaxFrames = 100; % 대표 프레임 수
-Info.preISOSSignalDumpOn = true;      % RNFL posterior -> preISOS target profile dump 저장
-Info.preISOSSignalDumpMaxFrames = 100;  % signal dump 대표 프레임 수
+Info.preISOSDebugMaxFrames = 300; % 균등 샘플 300프레임 저장
+Info.preISOSSignalDumpOn = false;      % signal dump 비활성화
+Info.preISOSSignalDumpMaxFrames = 300;  % signal dump 균등 샘플 수
 Info.preISOSSignalDumpPadPx = 24;     % detected ISOS 아래로 추가 저장할 depth margin (px)
+Info.saveFrameSampleCount = 300;      % b-scan/debug 저장용 균등 샘플 수
 Info.thrILM = 0.1;
 Info.thrNFL = 10;
 Info.thrISOS = 10;
 Info.preISOSSearchOffsetSigmaMult = 4;
 Info.preISOSNormDivisor = 60;
+Info.preISOSClusterReplaceOn = false;
+Info.preISOSTwoLoafReplaceOn = true;
+Info.preISOSClusterNumClusters = 4;
+Info.preISOSClusterMinArea = 150;
+Info.preISOSClusterMorphClose = [9 25];
+Info.preISOSClusterMorphOpen = [5 9];
+Info.preISOSClusterRansacMaxIter = 200;
+Info.preISOSClusterRansacResidualThrPx = 5;
+Info.preISOSClusterRansacMaxPoints = 30000;
+Info.preISOSTwoLoafMinGapPx = 3;
+Info.preISOSTwoLoafUseUpperForNFL = false;
+Info.outputUseISOSFit = true;
+Info.preISOSRefineNearFitOn = true;
+Info.preISOSRefineNearFitUpperPx = 2;
+Info.preISOSRefineNearFitLowerPx = 4;
+Info.preISOSRefineNearFitWinPx = 4;
+Info.preISOSRefineMode = 'edge-crossing';
 Info.segmentSigma = [20e-3 20e-3 10e-3]; % [sx sy sz] in mm
 Info.GCLprct = [80 100];
 Info.segmentOnly = true;       % true: 세그멘테이션만 수행 후 종료
